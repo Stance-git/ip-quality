@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-SCRIPT_VERSION="v2026.12.23.2"
+SCRIPT_VERSION="v2026.12.23.3"
 PROJECT_URL="https://github.com/Stance-git/ip-quality"
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -123,22 +123,22 @@ init_lang() {
         L[head_repo_lbl]="Project: "
 
         L[s1_title]="1. Basic Information"
-        L[s1_asn]="ASN:                    "
+        L[s1_asn]="ASN:                "
         L[s1_noasn]="Not Assigned"
-        L[s1_org]="Organization:           "
-        L[s1_l2]="Prefix Assignment:      "
-        L[s1_hist]="Prefix History:         "
+        L[s1_org]="Organization:       "
+        L[s1_l2]="Prefix Assignment:  "
+        L[s1_hist]="Prefix History:     "
         L[s1_lease_tag]="IP Lease"
         L[s1_alloc_tag]=" Alloc"
         L[s1_now_tag]="Now"
-        L[s1_loc]="Coordinates:            "
-        L[s1_map]="Map Link:               "
-        L[s1_city]="City:                   "
-        L[s1_country]="Actual Region:          "
-        L[s1_reg]="Registered Region:      "
-        L[s1_tz]="Time Zone:              "
-        L[s1_ggeo]="Google Geo:             "
-        L[s1_attr]="IP Attributes:          "
+        L[s1_loc]="Coordinates:        "
+        L[s1_map]="Map Link:           "
+        L[s1_city]="City:               "
+        L[s1_country]="Actual Region:      "
+        L[s1_reg]="Registered Region:  "
+        L[s1_tz]="Time Zone:          "
+        L[s1_ggeo]="Google Geo:         "
+        L[s1_attr]="IP Attributes:      "
         L[s1_native]=" Native IP "
         L[s1_bcast]=" Broadcast "
         L[s1_dual_isp]=" Dual-ISP Residential "
@@ -226,22 +226,22 @@ init_lang() {
         L[head_repo_lbl]="项目地址："
 
         L[s1_title]="一、基础信息"
-        L[s1_asn]="自治系统号：            "
+        L[s1_asn]="自治系统号：    "
         L[s1_noasn]="未分配"
-        L[s1_org]="组织：                  "
-        L[s1_l2]="网段归属：              "
-        L[s1_hist]="网段历史：              "
+        L[s1_org]="组织：          "
+        L[s1_l2]="网段归属：      "
+        L[s1_hist]="网段历史：      "
         L[s1_lease_tag]="网段租赁"
         L[s1_alloc_tag]="分配"
         L[s1_now_tag]="至今"
-        L[s1_loc]="坐标：                  "
-        L[s1_map]="地图：                  "
-        L[s1_city]="城市：                  "
-        L[s1_country]="使用地：                "
-        L[s1_reg]="注册地：                "
-        L[s1_tz]="时区：                  "
-        L[s1_ggeo]="Google定位：            "
-        L[s1_attr]="IP属性：                "
+        L[s1_loc]="坐标：          "
+        L[s1_map]="地图：          "
+        L[s1_city]="城市：          "
+        L[s1_country]="使用地：        "
+        L[s1_reg]="注册地：        "
+        L[s1_tz]="时区：          "
+        L[s1_ggeo]="Google定位：    "
+        L[s1_attr]="IP属性：        "
         L[s1_native]=" 原生IP "
         L[s1_bcast]=" 广播IP "
         L[s1_dual_isp]=" 双ISP家宽 "
@@ -420,7 +420,7 @@ media_badge() {
             noipv6)  printf "${Back_Yellow}${Font_White}No IPv6 ${Font_Suffix} " ;;
             native)  printf "${Back_Green}${Font_White} Native ${Font_Suffix} " ;;
             dns)     printf "${Back_Yellow}${Font_White} ViaDNS ${Font_Suffix} " ;;
-            *)       printf "         " ;;
+            *)       printf "${Font_D}%s${Font_Suffix} " "$(center_ascii "-" 8)" ;;
         esac
     else
         case "$st" in
@@ -439,7 +439,7 @@ media_badge() {
             noipv6)  printf "${Back_Yellow}${Font_White} 无IPv6 ${Font_Suffix} " ;;
             native)  printf "${Back_Green}${Font_White}  原生  ${Font_Suffix} " ;;
             dns)     printf "${Back_Yellow}${Font_White}  DNS   ${Font_Suffix} " ;;
-            *)       printf "         " ;;
+            *)       printf "${Font_D}%s${Font_Suffix} " "$(center_ascii "-" 8)" ;;
         esac
     fi
 }
@@ -461,7 +461,7 @@ center_ascii() {
 fmt_region_cell() {
     local reg="$1"
     if [[ -z "$reg" || "$reg" == "null" || "$reg" == "-" ]]; then
-        printf "         "
+        printf "${Font_Suffix}${Font_D}%s${Font_Suffix}${Font_Green} " "$(center_ascii "-" 8)"
         return
     fi
     local tag="[$reg]"
@@ -661,11 +661,26 @@ wrap_text_cols() {
     }' <<<"$text"
 }
 
-# Print a Section 1 field (24-col label + 48-col wrapped value)
+# Print bold section title with dim horizontal divider rule filling to 72 columns
+print_section_header() {
+    local title="$1"
+    local tw rule_w i rule=""
+    tw=$(display_width "$title")
+    rule_w=$((72 - tw - 1))
+    ((rule_w < 2)) && rule_w=2
+    for ((i = 0; i < rule_w; i++)); do
+        rule+="─"
+    done
+    printf "${Font_White}${Font_B}%s${Font_Suffix} ${Font_D}%s${Font_Suffix}\n" "$title" "$rule"
+}
+
+# Print a Section 1 field (16-col CN / 20-col EN label + wrapped value up to column 72)
 print_s1_wrapped() {
     local label="$1" text="$2" color="$3" cont_ind="${4:-}" hl_arrow="${5:-0}"
     [[ -z "$text" ]] && return 0
-    local max_w=48
+    local pad_w=16
+    [[ "$LANG_CODE" == "en" ]] && pad_w=20
+    local max_w=$((72 - pad_w))
     local lead_ind=""
     if [[ "$text" =~ ^([[:space:]]+)(.*)$ ]]; then
         lead_ind="${BASH_REMATCH[1]}"
@@ -684,12 +699,12 @@ print_s1_wrapped() {
             if [[ -n "$label" ]]; then
                 printf "${Font_Cyan}%s${Font_Suffix}" "$label"
             else
-                printf "%24s" ""
+                printf "%*s" "$pad_w" ""
             fi
             out_line="${lead_ind}${line}"
             first=0
         else
-            printf "%24s" ""
+            printf "%*s" "$pad_w" ""
             out_line="${cont_ind}${line}"
         fi
         if [[ "$hl_arrow" == "1" && "$out_line" == *"->"* ]]; then
@@ -4403,52 +4418,40 @@ probe_mail_and_dnsbl() {
 # ==============================================================================
 render_score_bar() {
     local label="$1" disp_txt="$2" val="$3" p3="$4" p4="$5" p5="$6" lbl_w="$7" risk_txt="$8"
-    local tmplen
+    local lbl_pad=$((16 - lbl_w))
+    ((lbl_pad < 1)) && lbl_pad=1
+
+    local bar_len
     if ((val >= p4)); then
         local denom=$((p5 - p4))
         ((denom <= 0)) && denom=1
-        tmplen=$((49 + 14 * (val - p4) / denom - lbl_w))
+        bar_len=$((33 + 14 * (val - p4) / denom))
     elif ((val >= p3)); then
         local denom=$((p4 - p3))
         ((denom <= 0)) && denom=1
-        tmplen=$((33 + 16 * (val - p3) / denom - lbl_w))
+        bar_len=$((17 + 15 * (val - p3) / denom))
     elif ((val >= 0)); then
         ((p3 <= 0)) && p3=1
-        tmplen=$((17 + 16 * val / p3 - lbl_w))
+        bar_len=$((3 + 13 * val / p3))
     else
-        tmplen=0
+        bar_len=3
     fi
-    ((tmplen < 2)) && tmplen=2
-    ((tmplen > 63 - lbl_w)) && tmplen=$((63 - lbl_w))
-
-    local tmp
-    tmp=$(printf '%*s' "$tmplen" '')
-    local total_len=${#tmp}
     local txt_len=${#disp_txt}
-    local pad_len=$((total_len - txt_len - 1))
+    ((bar_len < txt_len + 2)) && bar_len=$((txt_len + 2))
+    ((bar_len > 47)) && bar_len=47
+
+    local pad_len=$((bar_len - txt_len - 1))
     ((pad_len < 0)) && pad_len=0
-    local tmp1
-    tmp1="$(printf '%*s' "$pad_len" '')${disp_txt}|$(printf '%*s' 64 '')"
+    local bar_str
+    bar_str="$(printf '%*s' "$pad_len" '')${disp_txt}|"
 
-    local c1=$((16 - lbl_w))
-    ((c1 < 0)) && c1=0
-    local t1="${tmp1:0:c1}"
-    local t2="${tmp1:c1:16}"
-    local t3="${tmp1:c1+16:16}"
-    local t4_len=$((tmplen - c1 - 32))
-    local t4=""
-    if ((t4_len > 0)); then
-        t4="${tmp1:c1+32:t4_len}"
-    fi
-    # Trim trailing filler spaces past marker
-    local bar_end=$((pad_len + txt_len + 1))
-    ((bar_end <= c1)) && { t2=""; t3=""; t4=""; t1="${tmp1:0:bar_end}"; }
-    ((bar_end > c1 && bar_end <= c1 + 16)) && { t2="${tmp1:c1:bar_end-c1}"; t3=""; t4=""; }
-    ((bar_end > c1 + 16 && bar_end <= c1 + 32)) && { t3="${tmp1:c1+16:bar_end-c1-16}"; t4=""; }
-    ((bar_end > c1 + 32)) && { t4="${tmp1:c1+32:bar_end-c1-32}"; }
+    local t_green="${bar_str:0:16}"
+    local t_yellow="" t_red=""
+    ((bar_len > 16)) && t_yellow="${bar_str:16:16}"
+    ((bar_len > 32)) && t_red="${bar_str:32:bar_len-32}"
 
-    printf "${Font_Cyan}%s${L[s3_colon]}${Font_White}${Font_B}%s${Back_Green}%s${Back_Yellow}%s${Back_Red}%s${Font_Suffix} %b\n" \
-        "$label" "$t1" "$t2" "$t3" "$t4" "$risk_txt"
+    printf "${Font_Cyan}%s${L[s3_colon]}${Font_Suffix}%*s${Font_White}${Font_B}${Back_Green}%s${Back_Yellow}%s${Back_Red}%s${Font_Suffix} %b\n" \
+        "$label" "$lbl_pad" "" "$t_green" "$t_yellow" "$t_red" "$risk_txt"
 }
 
 # Helper to read key=value from probe file
@@ -4475,8 +4478,10 @@ render_report_svg() {
         PAD_BOT = 20
         OUTER_M = 12
         MAX_COLS = 72
+        HLINE_CH = sprintf("%c%c%c", 226, 148, 128)
         FF = "ui-monospace, JetBrains Mono, Fira Code, Cascadia Mono, SF Mono, Menlo, Consolas, Liberation Mono, PingFang SC, Hiragino Sans GB, Microsoft YaHei, Noto Sans CJK SC, monospace"
         n_lines = 0
+        clip_id = 0
     }
     function xml_esc(s,   r) {
         r = s
@@ -4583,8 +4588,28 @@ render_report_svg() {
         }
 
         base_x = OUTER_M + PAD_X
+        hdr_end = 0
+        if (n_lines >= 4 && lines[1] ~ /^#+$/) {
+            for (hln = 2; hln <= 6 && hln <= n_lines; hln++) {
+                if (lines[hln] ~ /^#+$/) { hdr_end = hln; break }
+            }
+        }
+        if (hdr_end > 2) {
+            hy = OUTER_M + PAD_TOP + 12.0
+            hh = (hdr_end - 1) * ROW_H - 1.5
+            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"7\" ry=\"7\" fill=\"#162033\" stroke=\"#26354d\" stroke-width=\"1\"/>\n", \
+                base_x - 8.0, hy, eff_cols * CELL_W + 16.0, hh
+        }
+
         for (ln = 1; ln <= n_lines; ln++) {
+            if (hdr_end > 2 && (ln == 1 || ln == hdr_end)) continue
             s = lines[ln]
+            row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
+            if (s ~ /^=+$/) {
+                printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#26354d\" stroke-width=\"1.2\"/>\n", \
+                    base_x, row_y + 10.5, base_x + eff_cols * CELL_W, row_y + 10.5
+                continue
+            }
             slen = length(s)
             n_ch = 0
             col = 0
@@ -4652,6 +4677,31 @@ render_report_svg() {
             row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
             text_y = row_y + 15.5
 
+            if (hdr_end > 2 && ln > 1 && ln < hdr_end) {
+                h1 = 1
+                while (h1 <= n_ch && c_ch[h1] == " ") h1++
+                h2 = n_ch
+                while (h2 >= h1 && c_ch[h2] == " ") h2--
+                if (h1 <= h2) {
+                    printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" text-anchor=\"middle\" xml:space=\"preserve\">", \
+                        OUTER_M + card_w / 2.0, text_y, FF
+                    hk = h1
+                    while (hk <= h2) {
+                        hfg = (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0")
+                        hb = c_b[hk]
+                        htok = ""
+                        while (hk <= h2 && (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0") == hfg && c_b[hk] == hb) {
+                            htok = htok c_ch[hk]
+                            hk++
+                        }
+                        hw_attr = (hb ? " font-weight=\"700\"" : "")
+                        printf "<tspan fill=\"%s\"%s>%s</tspan>", hfg, hw_attr, xml_esc(htok)
+                    }
+                    printf "</text>\n"
+                }
+                continue
+            }
+
             # Pass 1: Background runs (Section 3 score bars vs rounded pill badges)
             k = 1
             while (k <= n_ch) {
@@ -4670,11 +4720,23 @@ render_report_svg() {
                 is_bar = (n_segs > 1 || c_ch[sb] == "|")
 
                 if (is_bar) {
-                    for (sg = 1; sg <= n_segs; sg++) {
-                        rx_x = base_x + c_col[seg_a[sg]] * CELL_W
-                        rx_w = (c_col[seg_b[sg]] + c_w[seg_b[sg]] - c_col[seg_a[sg]]) * CELL_W
-                        printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" fill=\"%s\"/>\n", \
-                            rx_x, row_y + 3.0, rx_w, seg_bg[sg]
+                    bar_x = base_x + c_col[sa] * CELL_W
+                    bar_w = (c_col[sb] + c_w[sb] - c_col[sa]) * CELL_W
+                    if (n_segs == 1) {
+                        printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" rx=\"3\" ry=\"3\" fill=\"%s\"/>\n", \
+                            bar_x, row_y + 3.0, bar_w, seg_bg[1]
+                    } else {
+                        clip_id++
+                        printf "<clipPath id=\"bclip%d\"><rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" rx=\"3\" ry=\"3\"/></clipPath>\n", \
+                            clip_id, bar_x, row_y + 3.0, bar_w
+                        printf "<g clip-path=\"url(#bclip%d)\">\n", clip_id
+                        for (sg = 1; sg <= n_segs; sg++) {
+                            rx_x = base_x + c_col[seg_a[sg]] * CELL_W
+                            rx_w = (c_col[seg_b[sg]] + c_w[seg_b[sg]] - c_col[seg_a[sg]]) * CELL_W
+                            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" fill=\"%s\"/>\n", \
+                                rx_x, row_y + 3.0, rx_w, seg_bg[sg]
+                        }
+                        printf "</g>\n"
                     }
                     t = sa
                     while (t <= sb) {
@@ -4792,6 +4854,16 @@ render_report_svg() {
                     te = k
                     k++
                 }
+                sc = c_col[ts]
+                ec = c_col[te] + c_w[te]
+                tmp_hl = tok
+                gsub(HLINE_CH, "", tmp_hl)
+                if (length(tok) >= 6 && tmp_hl == "") {
+                    lx1 = base_x + sc * CELL_W + (sc > 9 ? -10.0 : 2.0)
+                    printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"1.2\"/>\n", \
+                        lx1, row_y + 10.5, base_x + ec * CELL_W, row_y + 10.5, (sc == 9 ? "#1f2937" : "#28374e")
+                    continue
+                }
                 if (tok ~ /^#+$/ || tok ~ /^=+$/) {
                     tfg = "#475569"
                 } else if (td) {
@@ -4801,10 +4873,10 @@ render_report_svg() {
                 } else {
                     tfg = "#e2e8f0"
                 }
-                sc = c_col[ts]
-                ec = c_col[te] + c_w[te]
                 w_attr = (tb ? " font-weight=\"700\"" : "")
-                if (sc != 24 && (tok ~ /^\[[A-Z0-9]{2,3}\]$/ || tok == "是" || tok == "否" || tok == "无" || tok == "Yes" || tok == "No" || tok == "N/A")) {
+                is_cell_tok = (tok == "是" || tok == "否" || tok == "无" || tok == "Yes" || tok == "No" || tok == "N/A" || tok == "-" ||
+                               (tok ~ /^\[[A-Z0-9]{2,3}\]$/ && ts >= 3 && c_ch[ts - 1] == " " && c_ch[ts - 2] == " "))
+                if (is_cell_tok) {
                     tx = base_x + (sc + ec) / 2.0 * CELL_W
                     anc = " text-anchor=\"middle\""
                 } else {
@@ -5362,6 +5434,10 @@ inspect_ip() {
         fi
     fi
 
+    local s1_pad_w=16
+    [[ "$LANG_CODE" == "en" ]] && s1_pad_w=20
+    local s1_val_w=$((72 - s1_pad_w))
+
     local l2_base="" l2_plain=""
     [[ -n "$l2_pfx" ]] && l2_base="$l2_pfx"
     if [[ -n "$l2_org" ]]; then
@@ -5376,14 +5452,14 @@ inspect_ip() {
     if [[ "$lease_matched" == "true" && -n "$lease_name" ]]; then
         if [[ $FULL_IP -eq 1 && -n "$lease_mnt" ]]; then
             lease_tag_txt="${L[s1_lease_tag]}: ${lease_name} · ${lease_mnt}"
-            if (($(display_width " ${lease_tag_txt} ") > 48)); then
+            if (($(display_width " ${lease_tag_txt} ") > s1_val_w)); then
                 lease_tag_txt="${L[s1_lease_tag]}: ${lease_name}"
             fi
         else
             lease_tag_txt="${L[s1_lease_tag]}: ${lease_name}"
         fi
-        if (($(display_width " ${lease_tag_txt} ") > 48)); then
-            lease_tag_txt="$(wrap_text_cols 44 "$lease_tag_txt" | head -n 1).."
+        if (($(display_width " ${lease_tag_txt} ") > s1_val_w)); then
+            lease_tag_txt="$(wrap_text_cols $((s1_val_w - 4)) "$lease_tag_txt" | head -n 1).."
         fi
         [[ -n "$l2_plain" ]] && l2_plain+=" [${lease_tag_txt}]" || l2_plain="[${lease_tag_txt}]"
     fi
@@ -5423,7 +5499,7 @@ inspect_ip() {
     fi
 
     local -a hist_lines=() plain_bgp_parts=()
-    if [[ -n "$alloc_line" && -n "$sub_upd_line" ]] && (($(display_width "${alloc_line} · ${sub_upd_line}") <= 48)); then
+    if [[ -n "$alloc_line" && -n "$sub_upd_line" ]] && (($(display_width "${alloc_line} · ${sub_upd_line}") <= s1_val_w)); then
         hist_lines+=("${alloc_line} · ${sub_upd_line}")
         hist_plain="${alloc_line} · ${sub_upd_line}"
     else
@@ -5488,7 +5564,7 @@ inspect_ip() {
         printf '%72s\n' '' | tr ' ' '#'
 
         # Section 1: Basic Information
-        printf "%b\n" "${L[s1_title]}"
+        print_section_header "${L[s1_title]}"
         if [[ -n "$asn" ]]; then
             printf "${Font_Cyan}%s${Font_Green}AS%s${Font_Suffix}\n" "${L[s1_asn]}" "$asn"
             [[ -n "$org" ]] && print_s1_wrapped "${L[s1_org]}" "$org" "$Font_Green"
@@ -5502,19 +5578,19 @@ inspect_ip() {
             [[ -n "$l2_pfx" ]] && pfx_w=$(display_width "$l2_pfx")
             [[ -n "$lease_tag_txt" ]] && badge_w=$(display_width " ${lease_tag_txt} ")
             if [[ -n "$l2_base" && -n "$lease_tag_txt" ]]; then
-                if ((l2_w + 1 + badge_w <= 48)); then
+                if ((l2_w + 1 + badge_w <= s1_val_w)); then
                     printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix} ${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" \
                         "${L[s1_l2]}" "$l2_base" "$lease_tag_txt"
-                elif [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > 48 && pfx_w + 1 + badge_w <= 48)); then
+                elif [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((pfx_w + 1 + badge_w <= s1_val_w)); then
                     printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix} ${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" \
                         "${L[s1_l2]}" "$l2_pfx" "$lease_tag_txt"
                     print_s1_wrapped "" "$l2_org_full" "$Font_Green"
                 else
                     print_s1_wrapped "${L[s1_l2]}" "$l2_base" "$Font_Green"
-                    printf "%24s${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" "" "$lease_tag_txt"
+                    printf "%*s${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" "$s1_pad_w" "" "$lease_tag_txt"
                 fi
             elif [[ -n "$l2_base" ]]; then
-                if [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > 48)); then
+                if [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > s1_val_w)); then
                     print_s1_wrapped "${L[s1_l2]}" "$l2_pfx" "$Font_Green"
                     print_s1_wrapped "" "$l2_org_full" "$Font_Green"
                 else
@@ -5537,12 +5613,8 @@ inspect_ip() {
                 fi
             done
         fi
-        [[ -n "$dms" ]] && print_s1_wrapped "${L[s1_loc]}" "$dms" "$Font_Green"
-        [[ -n "$map_url" ]] && print_s1_wrapped "${L[s1_map]}" "$map_url" "$Font_Green"
-        [[ -n "$city_str" ]] && print_s1_wrapped "${L[s1_city]}" "$city_str" "$Font_Green"
-        [[ -n "$cc" ]] && print_s1_wrapped "${L[s1_country]}" "[${cc}]${country_name}" "$Font_Green"
         [[ -n "$reg_disp" ]] && print_s1_wrapped "${L[s1_reg]}" "$reg_disp" "$Font_Green"
-        [[ -n "$tz" ]] && print_s1_wrapped "${L[s1_tz]}" "$tz" "$Font_Green"
+        [[ -n "$cc" ]] && print_s1_wrapped "${L[s1_country]}" "[${cc}]${country_name}" "$Font_Green"
         if [[ -n "$gem_loc" ]]; then
             if [[ "$gem_cc" == "CN" && "$cc" != "CN" ]]; then
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}"
@@ -5557,6 +5629,10 @@ inspect_ip() {
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc:-?}] ${gem_loc}" "$Font_Green"
             fi
         fi
+        [[ -n "$city_str" ]] && print_s1_wrapped "${L[s1_city]}" "$city_str" "$Font_Green"
+        [[ -n "$tz" ]] && print_s1_wrapped "${L[s1_tz]}" "$tz" "$Font_Green"
+        [[ -n "$dms" ]] && print_s1_wrapped "${L[s1_loc]}" "$dms" "$Font_Green"
+        [[ -n "$map_url" ]] && print_s1_wrapped "${L[s1_map]}" "$map_url" "$Font_Green"
 
         # IP Attributes Badges
         printf "${Font_Cyan}%s${Font_Suffix}" "${L[s1_attr]}"
@@ -5574,8 +5650,7 @@ inspect_ip() {
         printf "\n"
 
         # Section 2: IP Type Attributes (11-col label + 6 * 10-col cells = 71 cols)
-
-        printf "%b\n" "${L[s2_title]}"
+        print_section_header "${L[s2_title]}"
         printf "${Font_Cyan}%s${Font_I}%s%s%s%s%s%s${Font_Suffix}\n" \
             "${L[s2_db]}" \
             "$(center_ascii "IPPure" 10)" \
@@ -5602,7 +5677,7 @@ inspect_ip() {
             "$(type_badge "$c_ipq")"
 
         # Section 3: Risk Score
-        printf "%b\n" "${L[s3_title]}"
+        print_section_header "${L[s3_title]}"
         printf "%b\n" "${L[s3_range]}"
 
         local s_ippure s_scam s_env s_ipq
@@ -5678,7 +5753,7 @@ inspect_ip() {
             printf "\n"
         }
 
-        printf "%b\n" "${L[s4_title]}"
+        print_section_header "${L[s4_title]}"
         printf "${Font_Cyan}%s${Font_I}" "${L[s4_db]}"
         local idx
         for ((idx = 0; idx < 7; idx++)); do
@@ -5722,6 +5797,11 @@ inspect_ip() {
             local total=${#items[@]}
             local offset=0
             while ((offset < total)); do
+                if ((offset > 0)); then
+                    local sub_rule="" sr_i
+                    for ((sr_i = 0; sr_i < 62; sr_i++)); do sub_rule+="─"; done
+                    printf "%9s${Font_D}%s${Font_Suffix}\n" "" "$sub_rule"
+                fi
                 local -a chunk=("${items[@]:offset:7}")
                 printf "${Font_Cyan}%s${Font_I}" "${L[s5_svc]}"
                 local it lbl
@@ -5764,7 +5844,7 @@ inspect_ip() {
             done
         }
 
-        printf "%b\n" "${L[s5_title]}"
+        print_section_header "${L[s5_title]}"
         printf "${Font_Cyan}${Font_B}%s${Font_Suffix}\n" "${L[s5_global]}"
         render_media_matrix 1 "m_" \
             "tiktok:TikTok" "disney:Disney+" "netflix:Netflix" "youtube:YouTube" \
@@ -6006,7 +6086,8 @@ inspect_ip() {
                 fi
             )
             if [[ -n "$s6_body" ]]; then
-                printf "%b\n%s\n" "${L[s6_title]}" "$s6_body"
+                print_section_header "${L[s6_title]}"
+                printf "%s\n" "$s6_body"
             fi
         fi
 

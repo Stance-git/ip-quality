@@ -15,17 +15,22 @@
 
 ## 快速开始
 
+一键运行（默认双栈检测、IP 打码、自动上传无损 PNG 报告）：
+
 ```bash
-# 一键运行（默认双栈检测 + IP 打码 + 自动上传无损 PNG 报告）
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh)
+```
 
-# 一键运行并传入参数（示例：仅测 IPv4、跳过邮局检测）
+一键运行并传参（示例：仅测 IPv4、跳过邮局检测）：
+
+```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -4 -S
+```
 
-# 或克隆至本地运行
-git clone https://github.com/Stance-git/ip-quality.git
-cd ip-quality && chmod +x ip.sh
-./ip.sh
+克隆至本地运行：
+
+```bash
+git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod +x ip.sh && ./ip.sh
 ```
 
 ## 参数说明

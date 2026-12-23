@@ -15,17 +15,22 @@ A fast, concurrent, ad-free Bash script for IPv4/IPv6 IP quality analysis, autho
 
 ## Quick Start
 
+Run directly (default: dual-stack, masked IP, lossless PNG report link):
+
 ```bash
-# Run directly (default: dual-stack, masked IP, lossless PNG report link)
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -E
+```
 
-# Run directly with flags (e.g. IPv4 only, skip mail checks)
+Run directly with flags (e.g. IPv4 only, skip mail checks):
+
+```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -4 -E -S
+```
 
-# Or clone and run locally
-git clone https://github.com/Stance-git/ip-quality.git
-cd ip-quality && chmod +x ip.sh
-./ip.sh -E
+Clone and run locally:
+
+```bash
+git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod +x ip.sh && ./ip.sh -E
 ```
 
 ## Options

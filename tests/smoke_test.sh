@@ -80,11 +80,15 @@ for lc in cn en; do
         center_line_72 "${Font_B}${head_lbl}${Font_Cyan}${ip6_full} (IPv6)${Font_Suffix}"
         center_line_72 "${L[head_time]}  ${L[head_ver]}"
         [[ -n "${PROJECT_URL:-}" ]] && center_line_72 "${L[head_repo_lbl]}${Font_Cyan}${PROJECT_URL}${Font_Suffix}"
+        print_section_header "${L[s1_title]}"
         print_s1_wrapped "${L[s1_org]}" "Republican Unitary Telecommunication Enterprise Beltelecom Joint Stock Company" "$Font_Green"
         print_s1_wrapped "${L[s1_l2]}" "177.152.*.*/20" "$Font_Green"
         print_s1_wrapped "" "Companhia Itabirana Telecomunicações Ltda (一级分配/LACNIC)" "$Font_Green"
         print_s1_wrapped "${L[s1_ggeo]}" "[BR] Ouro Preto - State of Minas Gerais, Federative Republic of Brazil" "$Font_Green"
+        print_section_header "${L[s3_title]}"
+        render_score_bar "IPPure" "0" 0 25 55 100 8 "${L[r_vlow]}"
         render_score_bar "Scamalytics" "100" 100 20 60 100 13 "${L[r_vhigh]}"
+        print_section_header "${L[s6_title]}"
         if [[ "$lc" == "en" ]]; then
             printf "${Font_Cyan}%s${Font_Yellow}Generic/Dynamic PTR (FCrDNS OK, spam risk)${Font_Suffix}\n" "${L[s6_rdns]}"
         fi
