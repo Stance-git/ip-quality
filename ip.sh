@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-SCRIPT_VERSION="v2026.12.23.3"
+SCRIPT_VERSION="v2026.12.23"
 PROJECT_URL="https://github.com/Stance-git/ip-quality"
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -138,6 +138,7 @@ init_lang() {
         L[s1_reg]="Registered Region:  "
         L[s1_tz]="Time Zone:          "
         L[s1_ggeo]="Google Geo:         "
+        L[s1_mgeo]="Meta Geo:           "
         L[s1_attr]="IP Attributes:      "
         L[s1_native]=" Native IP "
         L[s1_bcast]=" Broadcast "
@@ -241,6 +242,7 @@ init_lang() {
         L[s1_reg]="注册地：        "
         L[s1_tz]="时区：          "
         L[s1_ggeo]="Google定位：    "
+        L[s1_mgeo]="Meta定位：      "
         L[s1_attr]="IP属性：        "
         L[s1_native]=" 原生IP "
         L[s1_bcast]=" 广播IP "
@@ -362,7 +364,7 @@ type_badge() {
             organization|org)
                 printf " ${Back_Yellow}${Font_White}${Font_B}  Org   ${Font_Suffix} " ;;
             ""|null|unknown|na)
-                printf "          " ;;
+                printf " ${Font_D}%s${Font_Suffix} " "$(center_ascii "-" 8)" ;;
             *)
                 printf " ${Back_Yellow}${Font_White}${Font_B} Other  ${Font_Suffix} " ;;
         esac
@@ -393,7 +395,7 @@ type_badge() {
             organization|org)
                 printf " ${Back_Yellow}${Font_White}${Font_B}  组织  ${Font_Suffix} " ;;
             ""|null|unknown|na)
-                printf "          " ;;
+                printf " ${Font_D}%s${Font_Suffix} " "$(center_ascii "-" 8)" ;;
             *)
                 printf " ${Back_Yellow}${Font_White}${Font_B}  其他  ${Font_Suffix} " ;;
         esac
@@ -473,8 +475,7 @@ clean_ansi() {
     printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g; s/\\\\033\\[[0-9;]*m//g; s/^[[:space:]]+//; s/[[:space:]]+$//'
 }
 
-# Calculate exact terminal display width (ASCII/Latin/Cyrillic=1, combining=0, CJK/Fullwidth/Emoji=2)
-# Expands \033 escapes first so both literal ${Font_*} strings and raw ESC sequences are stripped cleanly.
+# Terminal display width (ASCII/Latin=1, combining=0, CJK/Fullwidth=2)
 display_width() {
     local expanded
     expanded=$(printf '%b' "$1")
@@ -661,7 +662,6 @@ wrap_text_cols() {
     }' <<<"$text"
 }
 
-# Print bold section title with dim horizontal divider rule filling to 72 columns
 print_section_header() {
     local title="$1"
     local tw rule_w i rule=""
@@ -674,7 +674,6 @@ print_section_header() {
     printf "${Font_White}${Font_B}%s${Font_Suffix} ${Font_D}%s${Font_Suffix}\n" "$title" "$rule"
 }
 
-# Print a Section 1 field (16-col CN / 20-col EN label + wrapped value up to column 72)
 print_s1_wrapped() {
     local label="$1" text="$2" color="$3" cont_ind="${4:-}" hl_arrow="${5:-0}"
     [[ -z "$text" ]] && return 0
@@ -750,7 +749,6 @@ generate_dms() {
 }
 
 # ----------------------------- Country Lookup Tables --------------------------
-# Internal single-token English/CLDR country/territory lookup -> ISO Alpha-2
 _match_country_iso2_token() {
     local raw="$1"
     raw=$(printf '%s' "$raw" | sed -E "s/’/'/g; s/^[[:space:]]+//; s/[[:space:]]+$//")
@@ -945,7 +943,7 @@ _match_country_iso2_token() {
     esac
 }
 
-# Map English/CLDR location string (from Gemini K4WWud, Google Search footer, etc.) to ISO Alpha-2
+# Location string to ISO 3166-1 Alpha-2
 country_name_to_iso2() {
     local full="$1" cand res="" stripped
     [[ -z "$full" ]] && { echo ""; return; }
@@ -964,7 +962,7 @@ country_name_to_iso2() {
     echo "$res"
 }
 
-# Exact ISO 3166-1 Alpha-3 -> Alpha-2 lookup (used by Gemini WIZ country code; never slices first 2 chars)
+# ISO 3166-1 Alpha-3 to Alpha-2
 iso3_to_iso2() {
     case "${1^^}" in
         ABW) echo "AW" ;; AFG) echo "AF" ;; AGO) echo "AO" ;; AIA) echo "AI" ;; ALA) echo "AX" ;;
@@ -1174,7 +1172,6 @@ resolve_aaaa() {
     printf '%s' "$ip"
 }
 
-# Clean curl wrapper: always disables ~/.curlrc via -q; bypasses env proxies when -i is set without -x
 curl_q() {
     if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
         curl -q --noproxy '*' "$@"
@@ -1183,7 +1180,6 @@ curl_q() {
     fi
 }
 
-# Auxiliary metadata curl helper: prefers -i interface (without env proxy) before falling back to default route
 curl_aux() {
     local out=""
     if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
@@ -2594,7 +2590,6 @@ probe_ai_claude() {
     fi
 }
 
-# Google Gemini exact SWML region & real /app unlock check
 probe_ai_gemini() {
     local stack="$1" out="$2"
     local mth
@@ -2647,7 +2642,6 @@ probe_ai_gemini() {
     [[ -n "$a3" ]] && cc_a3=$(iso3_to_iso2 "$a3")
     cc="${cc_loc:-$cc_a3}"
 
-    # Fallback to Google homepage footer if Gemini SWML and WIZ country were both unavailable
     if [[ -z "$loc_str" && -z "$cc" ]]; then
         local g_home g_foot
         g_home=$(curl_s "$stack" "https://www.google.com/?hl=en" -sSL --max-time 6 -A "$UA_CHROME" \
@@ -2720,34 +2714,74 @@ probe_ai_meta() {
     local stack="$1" out="$2"
     local mth
     mth=$(check_dns_unlock_method "www.meta.ai")
-    local resp code body
-    resp=$(curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "$UA_CHROME" \
-        -H "Accept-Language: en-US,en;q=0.9" \
-        -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
-        -w "\n%{http_code}" 2>/dev/null || true)
-    code=$(printf '%s' "$resp" | tail -n 1 | tr -d '\r')
-    body=$(printf '%s' "$resp" | sed '$d')
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        write_media_res "$out" "bad" "" ""
+    local ai_f="${out}.ai" ig_f="${out}.ig"
+
+    (
+        curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "$UA_CHROME" \
+            -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+            -H "Accept-Language: en-US,en;q=0.9" \
+            -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
+            -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
+            -w "\n%{http_code}" >"$ai_f" 2>/dev/null || true
+    ) &
+    (
+        curl_s "$stack" "https://www.instagram.com/" -sSL --max-time 10 -A "$UA_CHROME" \
+            -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+            -H "Accept-Language: en-US,en;q=0.9" \
+            -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
+            -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" >"$ig_f" 2>/dev/null || true
+    ) &
+    wait
+
+    local resp="" ig_body="" code="" body="" meta_cc=""
+    [[ -f "$ai_f" ]] && resp=$(cat "$ai_f")
+    [[ -f "$ig_f" ]] && ig_body=$(cat "$ig_f")
+    rm -f "$ai_f" "$ig_f"
+
+    if [[ -n "$ig_body" ]]; then
+        meta_cc=$(printf '%s' "$ig_body" | sed -n 's/.*"PolarisSiteData",\[\],{"country_code":"\([A-Z]\{2\}\)".*/\1/p' | head -n 1)
+        [[ -z "$meta_cc" ]] && meta_cc=$(printf '%s' "$ig_body" | grep -oE '"country_code":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
+    fi
+
+    if [[ -n "$resp" ]]; then
+        code=$(printf '%s' "$resp" | tail -n 1 | tr -d '\r')
+        body=$(printf '%s' "$resp" | sed '$d')
+    fi
+    if [[ -z "$meta_cc" && -n "$body" ]]; then
+        meta_cc=$(printf '%s' "$body" | grep -oE '"country_code":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
+    fi
+
+    if [[ "$meta_cc" == "CN" ]]; then
+        write_media_res "$out" "cn" "CN" "" "CN"
         return
     fi
+
+    if [[ -z "$code" || "$code" == "000" ]]; then
+        write_media_res "$out" "bad" "$meta_cc" "" "$meta_cc"
+        return
+    fi
+
     if [[ "$body" == *"AbraGeoBlockedErrorRoot"* || "${body,,}" == *"not yet available in your country"* ]]; then
-        write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"executeChallenge"* || "$body" == *"__rd_verify_"* ]]; then
-        write_media_res "$out" "captcha" "" ""
-    elif [[ "$code" == "403" || "$code" == "451" ]]; then
-        write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
-        local reg
-        reg=$(printf '%s' "$body" | grep -oE '"locale":"[a-z]{2}_[A-Z]{2}"' | head -n 1 | cut -d'_' -f2 | tr -d '"')
-        if [[ "$body" == *"KadabraRootContainer"* || -n "$reg" ]]; then
-            write_media_res "$out" "yes" "$reg" "$mth"
-        else
-            write_media_res "$out" "no" "" ""
-        fi
+        write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
     else
-        write_media_res "$out" "bad" "" ""
+        case "$meta_cc" in
+            HK|MO|RU|BY|IR|KP|SY|CU)
+                write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
+                return ;;
+        esac
+        if [[ "$body" == *"executeChallenge"* || "$body" == *"__rd_verify_"* ]]; then
+            write_media_res "$out" "captcha" "$meta_cc" "" "$meta_cc"
+        elif [[ "$code" == "403" || "$code" == "451" ]]; then
+            write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
+        elif [[ "$code" == "200" ]]; then
+            if [[ "$body" == *"KadabraRootContainer"* || "$body" == *"AbraRoot"* ]]; then
+                write_media_res "$out" "yes" "$meta_cc" "$mth" "$meta_cc"
+            else
+                write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
+            fi
+        else
+            write_media_res "$out" "bad" "$meta_cc" "" "$meta_cc"
+        fi
     fi
 }
 
@@ -5199,8 +5233,8 @@ inspect_ip() {
     map_url=""
     [[ -n "$lat" && -n "$lon" ]] && map_url="https://maps.google.com/?q=${lat},${lon}"
 
-    # Gemini Google Geo (with YouTube region fallback if Gemini was unreachable)
-    local gem_cc="" gem_loc=""
+    # Google & Meta Geo
+    local gem_cc="" gem_loc="" meta_cc="" meta_name=""
     if [[ -f "$dir/a_gemini" ]]; then
         IFS='|' read -r _ gem_cc _ gem_loc <"$dir/a_gemini"
     fi
@@ -5211,6 +5245,10 @@ inspect_ip() {
             gem_cc="${yt_cc:-CN}"
             gem_loc="$(LANG_CODE="en" iso2_to_display_name "$gem_cc") (YouTube)"
         fi
+    fi
+    if [[ -f "$dir/a_meta" ]]; then
+        IFS='|' read -r _ meta_cc _ _ <"$dir/a_meta"
+        [[ -n "$meta_cc" ]] && meta_name=$(iso2_to_display_name "$meta_cc")
     fi
 
     # Native vs Broadcast (Authoritative RIR primary/subnet country vs actual GeoIP country)
@@ -5627,6 +5665,20 @@ inspect_ip() {
                 esac
             else
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc:-?}] ${gem_loc}" "$Font_Green"
+            fi
+        fi
+        if [[ -n "$meta_cc" ]]; then
+            if [[ "$meta_cc" == "CN" && "$cc" != "CN" ]]; then
+                print_s1_wrapped "${L[s1_mgeo]}" "[${meta_cc}]${meta_name}" "${Font_Red}${Font_B}"
+            elif [[ -n "$cc" && "$meta_cc" != "$cc" ]]; then
+                case "$meta_cc" in
+                    CN|HK|MO|RU|BY|IR|KP|SY|CU)
+                        print_s1_wrapped "${L[s1_mgeo]}" "[${meta_cc}]${meta_name}" "${Font_Red}${Font_B}" ;;
+                    *)
+                        print_s1_wrapped "${L[s1_mgeo]}" "[${meta_cc}]${meta_name}" "$Font_Yellow" ;;
+                esac
+            else
+                print_s1_wrapped "${L[s1_mgeo]}" "[${meta_cc}]${meta_name}" "$Font_Green"
             fi
         fi
         [[ -n "$city_str" ]] && print_s1_wrapped "${L[s1_city]}" "$city_str" "$Font_Green"
@@ -6165,6 +6217,8 @@ inspect_ip() {
             --arg tz "$tz" \
             --arg ggeo "$gem_loc" \
             --arg gcc "$gem_cc" \
+            --arg mcc "$meta_cc" \
+            --arg mcountry "$meta_name" \
             --argjson native "$([[ $is_native -eq 1 ]] && echo true || echo false)" \
             --arg ownership "$ownership_attr" \
             --argjson skip_mail "$SKIP_MAIL" \
@@ -6195,6 +6249,7 @@ inspect_ip() {
                     registeredCountryCode: (if $reg_cc=="" then null else $reg_cc end),
                     timezone: (if $tz=="" then null else $tz end),
                     googleGeo: (if $ggeo=="" then null else { location: $ggeo, countryCode: $gcc } end),
+                    metaGeo: (if $mcc=="" then null else { countryCode: $mcc, country: $mcountry } end),
                     isNative: $native,
                     ownership: (if $ownership=="" then null else $ownership end)
                 },

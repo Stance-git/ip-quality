@@ -40,7 +40,7 @@ if grep -nE '(^|[[:space:](])curl[[:space:]]' "$TARGET" | grep -vE '^[0-9]+:[[:s
     exit 1
 fi
 
-echo "[6/6] Verifying 72-column strict boundary wrapping & Google/ISO lookup accuracy..."
+echo "[6/6] Verifying 72-column layout & ISO lookup..."
 bash -c '
 set -euo pipefail
 TMP_LIB=$(mktemp)
@@ -49,7 +49,6 @@ sed "\$d" "'"$TARGET"'" >"$TMP_LIB"
 # shellcheck disable=SC1090
 source "$TMP_LIB"
 
-# 1) Verify ISO-3 -> ISO-2 and Google SWML country_name_to_iso2 edge cases
 [[ "$(iso3_to_iso2 IRL)" == "IE" ]] || { echo "FAIL: IRL -> IE"; exit 1; }
 [[ "$(iso3_to_iso2 BLR)" == "BY" ]] || { echo "FAIL: BLR -> BY"; exit 1; }
 [[ "$(iso3_to_iso2 PRK)" == "KP" ]] || { echo "FAIL: PRK -> KP"; exit 1; }
@@ -67,7 +66,6 @@ source "$TMP_LIB"
 [[ "$(country_name_to_iso2 "Yangon, Myanmar (Burma)")" == "MM" ]] || { echo "FAIL: Myanmar (Burma)"; exit 1; }
 [[ "$(country_name_to_iso2 "Abidjan, Côte d’Ivoire")" == "CI" ]] || { echo "FAIL: Cote dIvoire"; exit 1; }
 
-# 2) Verify strict <= 72 display columns across CN & EN worst-case lines
 for lc in cn en; do
     LANG_CODE="$lc"
     init_lang
@@ -85,6 +83,7 @@ for lc in cn en; do
         print_s1_wrapped "${L[s1_l2]}" "177.152.*.*/20" "$Font_Green"
         print_s1_wrapped "" "Companhia Itabirana Telecomunicações Ltda (一级分配/LACNIC)" "$Font_Green"
         print_s1_wrapped "${L[s1_ggeo]}" "[BR] Ouro Preto - State of Minas Gerais, Federative Republic of Brazil" "$Font_Green"
+        print_s1_wrapped "${L[s1_mgeo]}" "[BR]$(iso2_to_display_name BR)" "$Font_Green"
         print_section_header "${L[s3_title]}"
         render_score_bar "IPPure" "0" 0 25 55 100 8 "${L[r_vlow]}"
         render_score_bar "Scamalytics" "100" 100 20 60 100 13 "${L[r_vhigh]}"

@@ -6,22 +6,22 @@ A fast, concurrent, ad-free Bash script for IPv4/IPv6 IP quality analysis, autho
 
 ## Features
 
-- **Authoritative RIR & BGP Metadata**: Queries RIPE NCC (`stat.ripe.net`), 5-RIR RDAP (ARIN/RIPE/APNIC/LACNIC/AFRINIC), and ASN DNS mirrors directly for ASN, org, prefix assignment, IP lease platforms (`IPXO`, `LARUS`, `InterLIR`, etc.), Native vs. Broadcast status, and BGP routing history.
-- **Multi-Source Risk Cross-Validation**: Aggregates IPPure, IPForAI (IP2Proxy PX12), ipregistry, Scamalytics, IPWHOIS, IPinfo, IPQuery, ip-api, and IPLark with cross-database voting for residential/hosting classification, 0–100 risk scores, and proxy/VPN/Tor/abuse factors.
-- **Google Real-Time Geo**: Cross-verifies Google's internal SWML IP location via Gemini `K4WWud` RPC and WIZ session country (with Search footer fallback), highlighting CN/restricted misrouting in red and cross-country geo drift in yellow.
-- **Global, AI & Smart Regional Unlock**: Tests 7 global platforms, 5 AI services, and auto-selected regional streaming suites based on detected country (with Native vs. DNS unlock detection).
-- **Email Deliverability & Reputation**: Runs real ESMTP Port 25 handshakes (`curl smtp://` with `/dev/tcp` fallback, compatible with local `:25` listeners and SOCKS5 proxies) across 10 major MX providers, FCrDNS validation (without exposing raw PTR hostnames), Spamhaus authoritative NS, MXToolbox, Blocklist.de, StopForumSpam, and 36 DNSBLs.
-- **Zero-Dependency Lossless Report Image & Exports**: Built-in dark-theme renderer automatically converts per-stack reports to lossless PNG via [wsrv.nl](https://wsrv.nl/) and uploads them to permanent uncompressed image hosts ([Freeimage.host](https://freeimage.host/) primary, with [BeeIMG](https://beeimg.com/) and [pomf2.lain.la](https://pomf2.lain.la/) failover) with zero local residue (disable with `-I`); also supports dual-stack SOCKS5 proxies, masked IPs by default, JSON stdout (`-j`), and local `.txt`/`.ansi`/`.json`/`.svg` exports.
+- **Authoritative RIR & BGP Metadata**: Queries RIPE NCC, 5-RIR RDAP, and ASN DNS mirrors directly for ASN, org, prefix assignment, IP lease platforms (`IPXO`, `LARUS`, `InterLIR`, etc.), Native vs. Broadcast status, and BGP routing history.
+- **Multi-Source Risk Cross-Validation**: Aggregates IPPure, IPForAI (IP2Proxy PX12), ipregistry, Scamalytics, IPWHOIS, IPinfo, IPQuery, ip-api, and IPLark for residential/hosting classification, 0–100 risk scores, and proxy/VPN/Tor/abuse factors.
+- **Google & Meta Real-Time Geo**: Detects server-side IP geolocation perceived by Google and Meta, highlighting CN/restricted misrouting and cross-country drift.
+- **Global, AI & Smart Regional Unlock**: Tests 7 global platforms, 5 AI services, and auto-selected regional streaming suites based on detected country (distinguishing Native vs. DNS unlock).
+- **Email Deliverability & Reputation**: Runs Port 25 ESMTP handshakes across 10 major MX providers (compatible with SOCKS5 proxies), alongside FCrDNS checks, Spamhaus authoritative NS, MXToolbox, Blocklist.de, StopForumSpam, and 36 DNSBLs.
+- **Lossless Report Image & Exports**: Built-in dark-card renderer converts reports to lossless PNG via [wsrv.nl](https://wsrv.nl/) and uploads to uncompressed permanent hosts ([Freeimage.host](https://freeimage.host/) primary, [BeeIMG](https://beeimg.com/) and [pomf2.lain.la](https://pomf2.lain.la/) failover); supports masked IPs, dual-stack SOCKS5, JSON stdout (`-j`), and local `.txt`/`.ansi`/`.json`/`.svg` exports.
 
 ## Quick Start
 
-Run directly (default: dual-stack, masked IP, lossless PNG report link):
+Default run (dual-stack, masked IP, PNG report URL):
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -E
 ```
 
-Run directly with flags (e.g. IPv4 only, skip mail checks):
+Run with options (IPv4 only, skip mail checks):
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -4 -E -S
@@ -37,44 +37,44 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 
 | Option | Description |
 | --- | --- |
-| `-4` / `-6` | Test IPv4 only / IPv6 only. Defaults to dual-stack; recommended when pairing with `-i <source_ip>` or on single-stack hosts |
-| `-f` | Display full IP addresses, unmasked prefixes, and WHOIS maintainer handles (default masks last two IPv4 octets & IPv6 suffix for safe sharing) |
-| `-i <iface\|ip>` | Bind to an outbound interface (e.g. `eth1`, `wg0`; requires root / `CAP_NET_RAW`) or local source IP; automatically bypasses env proxies & `.curlrc` when `-x` is unset |
-| `-x <proxy_url>` | Probe a remote node via `http(s)://` or `socks5(h)://` (supports `user:pass@host:port`); SOCKS5 natively supports dual-stack IPv4/IPv6 & Port 25 ESMTP checks, while HTTP proxies skip Port 25 |
-| `-R <region>` | Regional streaming suite: `auto` (default, matched by detected country), `us`, `gb`, `jp`, `tw`, `hk`, `sg`, `kr`, `eu`, `au`, `cn`, or `none` (skip regional suite for faster runs) |
-| `-S` | Skip Section 6 (Port 25 ESMTP handshakes, FCrDNS, mail reputation sites, and 36 DNSBLs) for faster unlock-only checks |
-| `-I`, `--no-img` | Disable automatic PNG report rendering & image host upload (enabled by default; returns one lossless PNG URL per stack) |
-| `-l <cn\|en>` / `-E` | Report language: `cn` (Chinese, CST timestamp; default) or `-l en` / `-E` (English, UTC timestamp) |
-| `-o <filepath>` | Export report locally (refuses to overwrite existing files); format inferred from extension: `.txt` (plain text), `.ansi` (ANSI colored), `.json` (structured data), `.svg` (local dark-theme vector card; dual-stack writes `*_v4.svg` & `*_v6.svg`) |
-| `-j` | Print structured JSON only to `stdout` (silences spinner; outputs a single object for single-stack or an array for dual-stack; includes `head.imageUrl` unless `-I` is passed) |
-| `-n` / `-y` | `-n` skips dependency checks (for minimal containers with `curl` + `jq`); `-y` auto-installs missing packages non-interactively |
-| `-h`, `--help` | Show CLI help message |
+| `-4` / `-6` | Test IPv4 only / IPv6 only (default: dual-stack; recommended when pairing with `-i <source_ip>`) |
+| `-f` | Display full IP addresses, unmasked prefixes, and WHOIS maintainer handles (default: masked) |
+| `-i <iface\|ip>` | Bind to an outbound interface (e.g. `eth1`, `wg0`) or local source IP; bypasses env proxies & `.curlrc` when `-x` is unset |
+| `-x <proxy_url>` | Use an `http(s)://` or `socks5(h)://` proxy; SOCKS5 supports dual-stack & Port 25 checks, HTTP skips Port 25 |
+| `-R <region>` | Regional streaming suite: `auto` (default), `us`, `gb`, `jp`, `tw`, `hk`, `sg`, `kr`, `eu`, `au`, `cn`, `none` (skip) |
+| `-S` | Skip Port 25 SMTP, FCrDNS, mail reputation, and DNSBL checks |
+| `-I`, `--no-img` | Disable PNG report generation & upload (enabled by default) |
+| `-l <cn\|en>` / `-E` | Report language: `cn` (CST, default) or `-l en` / `-E` (UTC) |
+| `-o <filepath>` | Save report locally (no overwrite): `.txt`, `.ansi`, `.json`, `.svg` (dual-stack SVG saves `*_v4.svg` & `*_v6.svg`) |
+| `-j` | Output JSON to `stdout` (object for single-stack, array for dual-stack; includes `head.imageUrl` unless `-I` is set) |
+| `-n` / `-y` | Skip dependency check / Auto-install missing dependencies |
+| `-h`, `--help` | Show help message |
 
 ## Examples
 
 ```bash
-# 1. Default dual-stack check (masked IP, auto regional suite, lossless PNG link)
+# Default dual-stack check
 ./ip.sh -E
 
-# 2. Private self-audit on IPv4 (full IP & prefix details, no image upload)
+# Full IPv4 details locally without image upload
 ./ip.sh -4 -f -E -I
 
-# 3. Fast streaming & AI unlock check (skip regional suite and mail/DNSBL)
+# Fast global & AI unlock check (skip regional suite and mail)
 ./ip.sh -4 -E -R none -S
 
-# 4. Multi-NIC / multi-IP server (bind to WireGuard wg0 or a specific source IP)
+# Bind to a specific interface or source IP
 ./ip.sh -i wg0 -4 -E
 ./ip.sh -i 203.0.113.10 -4 -E
 ./ip.sh -i 2001:db8::10 -6 -E
 
-# 5. Test a remote SOCKS5 or HTTP proxy (dual-stack + Port 25 supported over SOCKS5)
+# Probe via SOCKS5 or HTTP proxy
 ./ip.sh -E -x socks5://user:pass@198.51.100.10:1080
 ./ip.sh -4 -E -x http://127.0.0.1:7890 -S
 
-# 6. Force a target regional streaming suite (e.g. test DNS unlock for Japan)
+# Force Japan regional suite
 ./ip.sh -4 -E -R jp -I
 
-# 7. Local report exports & JSON automation
+# Local file export & JSON parsing
 ./ip.sh -4 -E -I -o report.svg
 ./ip.sh -E -I -o report.json
 ./ip.sh -4 -I -j | jq '{ip: .head.ip, risk: .scores, ai: .unlock.ai}'
