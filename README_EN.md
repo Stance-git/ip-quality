@@ -91,9 +91,9 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 | `gb` (GB) | BBC iPlayer, ITVX, Channel 4, Channel 5, Sky / NOW TV, Discovery+, Paramount+, Pluto TV |
 | `jp` (JP) | AbemaTV, DMM TV, DMM, Hulu JP, TVer, Lemino, FOD, Telasa, Niconico, Radiko, Rakuten TV JP |
 | `tw` (TW) | Bilibili TW, KKTV, LiTV, MyVideo, Hami Video, 4GTV, CatchPlay+, HBO Max, iQIYI |
-| `hk` (HK/MO) | Bilibili HK/MO/TW, Viu.com, ViuTV, MyTVSuper, Now E, TVBAnywhere+, HBO Max, iQIYI |
+| `hk` (HK/MO) | Bilibili HK/MO/TW, Viu.com, ViuTV, MyTVSuper, Now TV, TVBAnywhere+, HBO Max, iQIYI |
 | `sg` (SG/SEA) | B-Global, MeWatch, Viu.com, CatchPlay+, TVBAnywhere+, HBO Max, iQIYI, Paramount+ |
-| `kr` (KR) | Wavve, Tving, Coupang Play, Naver TV, SOOP, iQIYI |
+| `kr` (KR) | Wavve, Tving, KBS, Naver TV, SOOP, iQIYI |
 | `eu` (DE/FR/EU) | DACH: ZDF, Joyn, Sky DE · FR: Canal+, Molotov · Pan-EU: SkyShowtime, ARTE, RaiPlay, HBO Max, Discovery+, Paramount+, Pluto TV |
 | `au` (AU/NZ) | Binge, SBS On Demand, ABC iView, 9Now, 10 play, BritBox, Paramount+, HBO Max, TVBAnywhere+ |
 | `cn` (CN) | Bilibili CN |

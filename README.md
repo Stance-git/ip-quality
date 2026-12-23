@@ -91,9 +91,9 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 | `gb`（英国） | BBC iPlayer、ITVX、Channel 4、Channel 5、Sky / NOW TV、Discovery+、Paramount+、Pluto TV |
 | `jp`（日本） | AbemaTV、DMM TV、DMM、Hulu JP、TVer、Lemino、FOD、Telasa、Niconico、Radiko、Rakuten TV JP |
 | `tw`（台湾） | Bilibili 台湾、KKTV、LiTV、MyVideo、Hami Video、4GTV、CatchPlay+、HBO Max、iQIYI |
-| `hk`（港澳） | Bilibili 港澳台、Viu.com、ViuTV、MyTVSuper、Now E、TVBAnywhere+、HBO Max、iQIYI |
+| `hk`（港澳） | Bilibili 港澳台、Viu.com、ViuTV、MyTVSuper、Now TV、TVBAnywhere+、HBO Max、iQIYI |
 | `sg`（东南亚） | B-Global、MeWatch、Viu.com、CatchPlay+、TVBAnywhere+、HBO Max、iQIYI、Paramount+ |
-| `kr`（韩国） | Wavve、Tving、Coupang Play、Naver TV、SOOP、iQIYI |
+| `kr`（韩国） | Wavve、Tving、KBS、Naver TV、SOOP、iQIYI |
 | `eu`（欧洲） | 德语区：ZDF、Joyn、Sky DE · 法语区：Canal+、Molotov · 泛欧：SkyShowtime、ARTE、RaiPlay、HBO Max、Discovery+、Paramount+、Pluto TV |
 | `au`（大洋洲） | Binge、SBS On Demand、ABC iView、9Now、10 play、BritBox、Paramount+、HBO Max、TVBAnywhere+ |
 | `cn`（中国大陆） | Bilibili 大陆 |
