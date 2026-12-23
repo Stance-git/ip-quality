@@ -2717,11 +2717,9 @@ probe_ai_meta() {
     local ai_f="${out}.ai" ig_f="${out}.ig"
 
     (
-        curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "$UA_CHROME" \
+        curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "Twitterbot/1.0" \
             -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
             -H "Accept-Language: en-US,en;q=0.9" \
-            -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-            -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
             -w "\n%{http_code}" >"$ai_f" 2>/dev/null || true
     ) &
     (
@@ -2733,7 +2731,7 @@ probe_ai_meta() {
     ) &
     wait
 
-    local resp="" ig_body="" code="" body="" meta_cc=""
+    local resp="" ig_body="" code="" body="" meta_cc="" is_allowed="" tos_reg=""
     [[ -f "$ai_f" ]] && resp=$(cat "$ai_f")
     [[ -f "$ig_f" ]] && ig_body=$(cat "$ig_f")
     rm -f "$ai_f" "$ig_f"
@@ -2747,8 +2745,13 @@ probe_ai_meta() {
         code=$(printf '%s' "$resp" | tail -n 1 | tr -d '\r')
         body=$(printf '%s' "$resp" | sed '$d')
     fi
-    if [[ -z "$meta_cc" && -n "$body" ]]; then
-        meta_cc=$(printf '%s' "$body" | grep -oE '"country_code":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
+    if [[ -n "$body" ]]; then
+        is_allowed=$(printf '%s' "$body" | grep -oE '\\?"isAllowed\\?":(true|false)' | head -n 1 | grep -oE '(true|false)' || true)
+        if [[ -z "$meta_cc" ]]; then
+            tos_reg=$(printf '%s' "$body" | sed -n 's/.*\\"isAllowed\\":[^,]*,\\"blockReason\\":[^,]*,\\"tosRegion\\":\\"\([A-Z]\{2\}\)\\".*/\1/p' | head -n 1)
+            [[ "$tos_reg" == "UK" ]] && tos_reg="GB"
+            [[ "$tos_reg" != "EU" ]] && meta_cc="$tos_reg"
+        fi
     fi
 
     if [[ "$meta_cc" == "CN" ]]; then
@@ -2761,27 +2764,22 @@ probe_ai_meta() {
         return
     fi
 
-    if [[ "$body" == *"AbraGeoBlockedErrorRoot"* || "${body,,}" == *"not yet available in your country"* ]]; then
-        write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
-    else
-        case "$meta_cc" in
-            HK|MO|RU|BY|IR|KP|SY|CU)
-                write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
-                return ;;
-        esac
-        if [[ "$body" == *"executeChallenge"* || "$body" == *"__rd_verify_"* ]]; then
-            write_media_res "$out" "captcha" "$meta_cc" "" "$meta_cc"
-        elif [[ "$code" == "403" || "$code" == "451" ]]; then
+    case "$meta_cc" in
+        HK|MO|RU|BY|IR|KP|SY|CU)
             write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
-        elif [[ "$code" == "200" ]]; then
-            if [[ "$body" == *"KadabraRootContainer"* || "$body" == *"AbraRoot"* ]]; then
-                write_media_res "$out" "yes" "$meta_cc" "$mth" "$meta_cc"
-            else
-                write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
-            fi
-        else
-            write_media_res "$out" "bad" "$meta_cc" "" "$meta_cc"
-        fi
+            return ;;
+    esac
+
+    if [[ "$is_allowed" == "false" || "$body" == *"AbraGeoBlockedErrorRoot"* || "${body,,}" == *"not yet available in your country"* ]]; then
+        write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
+    elif [[ "$is_allowed" == "true" || ( "$code" == "200" && ( "$body" == *"KadabraRootContainer"* || "$body" == *"AbraRoot"* ) ) ]]; then
+        write_media_res "$out" "yes" "$meta_cc" "$mth" "$meta_cc"
+    elif [[ "$code" == "403" || "$code" == "451" ]]; then
+        write_media_res "$out" "no" "$meta_cc" "" "$meta_cc"
+    elif [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "$meta_cc" "" "$meta_cc"
+    else
+        write_media_res "$out" "bad" "$meta_cc" "" "$meta_cc"
     fi
 }
 
@@ -5311,15 +5309,37 @@ inspect_ip() {
         [[ "$ai_px_type" == "SES" || "$net_type" == *"crawler"* ]] && ai_bot="true"
     fi
 
-    local res_use_votes=0 host_use_votes=0 srv_yes_votes=0 srv_no_votes=0 u_tok s_tok
-    for u_tok in "$u_ippure" "$u_ipforai" "$u_ipreg" "$raw_px_usage" "$u_ipinfo" "$u_ipapi"; do
-        case "${u_tok,,}" in
-            isp|residential|lineisp|consumer*|fixed_broadband|isp_network|mobile|wireless|mob|cellular|mobile_carrier)
-                ((res_use_votes++)) ;;
-            hosting|dch|datacenter*|server|public_cloud|cloud|cdn|content*|spider|ses|crawler|bot*|proxy|vpn*|tor*|*_proxy)
-                ((host_use_votes++)) ;;
+    local res_use_votes=0 host_use_votes=0 com_isp_votes=0 com_host_votes=0 srv_yes_votes=0 srv_no_votes=0 u_tok c_tok s_tok
+    _is_isp_type() {
+        case "${1,,}" in
+            isp|residential|lineisp|consumer*|fixed_broadband|isp_network|mobile|wireless|mob|cellular|mobile_carrier) return 0 ;;
+            *) return 1 ;;
         esac
+    }
+    _is_host_type() {
+        case "${1,,}" in
+            hosting|dch|datacenter*|server|public_cloud|cloud|cdn|content*|spider|ses|crawler|bot*|proxy|vpn*|tor*|*_proxy) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    for u_tok in "$u_ippure" "$u_ipforai" "$u_ipreg" "$raw_px_usage" "$u_ipinfo" "$u_ipapi"; do
+        if _is_isp_type "$u_tok"; then
+            ((res_use_votes++))
+        elif _is_host_type "$u_tok"; then
+            ((host_use_votes++))
+        fi
     done
+    for c_tok in "$u_ippure" "$c_ipforai" "$c_ipreg" "$c_ipforai" "$c_ipinfo" "$c_ipq"; do
+        if _is_isp_type "$c_tok"; then
+            ((com_isp_votes++))
+        elif _is_host_type "$c_tok"; then
+            ((com_host_votes++))
+        fi
+    done
+    local dual_pair_hits=0
+    _is_isp_type "$u_ipinfo" && _is_isp_type "$c_ipinfo" && ((dual_pair_hits++))
+    _is_isp_type "$u_ipreg" && _is_isp_type "$c_ipreg" && ((dual_pair_hits++))
+
     for s_tok in \
         "$ai_srv" \
         "$(kv_get "$dir/ipregistry" "srv")" \
@@ -5335,24 +5355,7 @@ inspect_ip() {
         fi
     done
 
-    local has_res_signal=0 is_majority_host=0 ownership_attr="hosting"
-    if ((res_use_votes > 0)) || [[ "$ippure_res" == "true" || "$net_type" == "consumer_isp_likely" ]]; then
-        has_res_signal=1
-    fi
-    if ((host_use_votes > res_use_votes)) || ((srv_yes_votes > 0 && srv_yes_votes >= srv_no_votes && host_use_votes >= 1)); then
-        is_majority_host=1
-    fi
-    if [[ "$dual_isp" == "dual_isp" && $is_majority_host -eq 0 ]]; then
-        ownership_attr="dual_isp"
-    elif [[ $has_res_signal -eq 1 && $is_majority_host -eq 0 ]] && ((res_use_votes > host_use_votes || srv_no_votes > srv_yes_votes)); then
-        ownership_attr="isp"
-    elif [[ "$dual_isp" == "single_isp_hosting" ]]; then
-        ownership_attr="single_isp_hosting"
-    else
-        ownership_attr="hosting"
-    fi
-
-    # L2 Subnet Organization / Leasing Platform & Prefix History (Authoritative 5-RIR RDAP & RIPE NCC Primary)
+    # L2 Subnet Organization / Leasing Platform & Prefix History
     local rdap_rir rdap_pfx rdap_type rdap_org_strict rdap_org_admin rdap_ip_mnts rdap_as_mnts rdap_reg_date
     local bgp_pfx w_pfx w_netname w_org_strict w_descr w_status w_mnt w_date irr_descr rir rir_pfx_raw rir_date bgp_hops_data as_reg
     local auth_lease_matched auth_lease_name auth_lease_mnt auth_lease_pfx
@@ -5408,6 +5411,27 @@ inspect_ip() {
         lease_name=$(kv_get "$dir/ipforai" "lease_name")
         lease_mnt=$(kv_get "$dir/ipforai" "lease_mnt")
         lease_pfx=$(kv_get "$dir/ipforai" "lease_pfx")
+    fi
+
+    local has_res_signal=0 is_majority_host=0 ownership_attr="hosting"
+    if ((res_use_votes > 0)) || [[ "$ippure_res" == "true" || "$net_type" == "consumer_isp_likely" ]]; then
+        has_res_signal=1
+    fi
+    if ((host_use_votes > res_use_votes)) || \
+       ((host_use_votes == res_use_votes && host_use_votes > 0 && com_host_votes > com_isp_votes)) || \
+       ((srv_yes_votes > 0 && srv_yes_votes >= srv_no_votes && host_use_votes >= 1)) || \
+       [[ "$lease_matched" == "true" && ( $host_use_votes -ge 1 || $com_host_votes -ge 1 || $srv_yes_votes -ge 1 ) ]]; then
+        is_majority_host=1
+    fi
+    if [[ "$lease_matched" != "true" && $is_majority_host -eq 0 ]] && ((com_isp_votes > com_host_votes)) && \
+       { [[ "$dual_isp" == "dual_isp" ]] || { [[ -z "$dual_isp" ]] && ((dual_pair_hits >= 2 || (dual_pair_hits >= 1 && res_use_votes > host_use_votes))); }; }; then
+        ownership_attr="dual_isp"
+    elif [[ $has_res_signal -eq 1 && $is_majority_host -eq 0 ]] && ((res_use_votes > host_use_votes || srv_no_votes > srv_yes_votes)); then
+        ownership_attr="isp"
+    elif [[ "$dual_isp" == "single_isp_hosting" ]] || { [[ "$lease_matched" == "true" ]] && _is_isp_type "$c_ipforai"; }; then
+        ownership_attr="single_isp_hosting"
+    else
+        ownership_attr="hosting"
     fi
 
     local shared_mnt_org=""
