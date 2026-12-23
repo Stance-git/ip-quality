@@ -1174,19 +1174,19 @@ resolve_aaaa() {
 
 curl_q() {
     if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
-        curl -q --noproxy '*' "$@"
+        curl -q -A "$UA_CHROME" --noproxy '*' "$@"
     else
-        curl -q "$@"
+        curl -q -A "$UA_CHROME" "$@"
     fi
 }
 
 curl_aux() {
     local out=""
     if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
-        out=$(curl -q --noproxy '*' --interface "$USE_NIC" "$@" 2>/dev/null || true)
+        out=$(curl -q -A "$UA_CHROME" --noproxy '*' --interface "$USE_NIC" "$@" 2>/dev/null || true)
     fi
     if [[ -z "$out" ]]; then
-        out=$(curl -q "$@" 2>/dev/null || true)
+        out=$(curl -q -A "$UA_CHROME" "$@" 2>/dev/null || true)
     fi
     printf '%s' "$out"
 }
@@ -1591,12 +1591,12 @@ probe_authoritative_rir() {
     rir_fetch() {
         local url="$1" tm="${2:-10}" res=""
         if [[ -n "${RAW_PROXY:-}" && -n "${PROXY_REMOTE:-}" ]]; then
-            res=$(curl -q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q -A "$UA_CHROME" ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         elif [[ -n "${USE_NIC:-}" ]]; then
-            res=$(curl -q --noproxy '*' --interface "$USE_NIC" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q -A "$UA_CHROME" --noproxy '*' --interface "$USE_NIC" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         fi
         if [[ -z "$res" || "$res" != *"{"* ]]; then
-            res=$(curl -q -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q -A "$UA_CHROME" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         fi
         [[ -n "$res" && "$res" == *"{"* ]] && printf '%s' "$res" || true
     }
@@ -2122,9 +2122,8 @@ EOF
         return 0
     fi
 
-    # Fallback: ipinfo.check.place scamalytics mirror (requires matching egress IP & curl UA)
     local resp
-    resp=$(curl_s "$stack" "https://ipinfo.check.place/${ip}?db=scamalytics" -fsSL --max-time 8 2>/dev/null || true)
+    resp=$(curl_s "$stack" "https://ipinfo.check.place/${ip}?db=scamalytics" -fsSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
     if [[ -n "$resp" ]] && jq -e '.scamalytics' >/dev/null 2>&1 <<<"$resp"; then
         jq -r '
             def b(x): if x == null then "" else (x|tostring) end;
@@ -2530,7 +2529,7 @@ probe_ai_chatgpt() {
         -A "$UA_CHROME" -H "authorization: Bearer null" \
         -H "origin: https://platform.openai.com" -H "referer: https://platform.openai.com/" 2>/dev/null || true)
     r2=$(curl_s "$stack" "https://ios.chat.openai.com/" -sS --max-time 10 -A "$UA_CHROME" 2>/dev/null || true)
-    trace=$(curl_s "$stack" "https://chatgpt.com/cdn-cgi/trace" -sS --max-time 6 2>/dev/null || true)
+    trace=$(curl_s "$stack" "https://chatgpt.com/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
     cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
 
     if [[ -z "$r1" && -z "$r2" ]]; then
@@ -2563,10 +2562,10 @@ probe_ai_claude() {
     local mth
     mth=$(check_dns_unlock_method "claude.ai")
     local api_res api_code web_url trace cc
-    api_res=$(curl_s "$stack" "https://api.anthropic.com/v1/messages" -sS --max-time 8 -w "\n%{http_code}" 2>/dev/null || true)
+    api_res=$(curl_s "$stack" "https://api.anthropic.com/v1/messages" -sS --max-time 8 -A "$UA_CHROME" -w "\n%{http_code}" 2>/dev/null || true)
     api_code=$(printf '%s' "$api_res" | tail -n 1 | tr -d '\r')
     web_url=$(curl_s "$stack" "https://claude.ai/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{url_effective}' 2>/dev/null || true)
-    trace=$(curl_s "$stack" "https://claude.ai/cdn-cgi/trace" -sS --max-time 6 2>/dev/null || true)
+    trace=$(curl_s "$stack" "https://claude.ai/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
     cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
 
     if [[ -z "$api_code" || "$api_code" == "000" ]] && [[ -z "$cc" ]]; then
@@ -2690,7 +2689,7 @@ probe_ai_grok() {
     mth=$(check_dns_unlock_method "grok.com")
     local api_code trace cc
     api_code=$(curl_s "$stack" "https://api.x.ai/v1/models" -sS -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
-    trace=$(curl_s "$stack" "https://grok.com/cdn-cgi/trace" -sS --max-time 6 2>/dev/null || true)
+    trace=$(curl_s "$stack" "https://grok.com/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
     cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
 
     if [[ -z "$api_code" || "$api_code" == "000" ]]; then
@@ -2846,13 +2845,28 @@ probe_reg_paramount() {
 
 probe_reg_hulu_us() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://www.hulu.com/welcome" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
+    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.hulu.com")" ]]; then
+        write_media_res "$out" "noipv6" "" ""
+        return
+    fi
+    local resp meta code="" url="" body rc=0
+    resp=$(curl_s "$stack" "https://www.hulu.com/welcome" -sSL --compressed --max-time 8 -A "$UA_CHROME" \
+        -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
+        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
+        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc=$?
+    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r')
+    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        code="${BASH_REMATCH[1]}"
+        url="${BASH_REMATCH[2]}"
+    fi
+    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
+    if [[ -z "$code" || "$code" == "000" ]]; then
+        [[ "$stack" == "6" && $rc -eq 6 ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+    elif [[ "$url" == *"disneyplus.com"* || "$code" == "403" || "$code" == "451" || "$body" == *"Hulu is available only in the U.S."* || "$body" == *"Reference #"* ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"Hulu is available only in the U.S."* || "$body" == *"Reference #"* ]]; then
-        write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"Disney+"* || "$body" == *"hulustream"* || "$body" == *"Free Trial"* ]]; then
+    elif [[ "$code" == "200" ]] && [[ "$body" == *"hulustream"* || "$body" == *"Disney+"* || "$body" == *"Free Trial"* ]]; then
         write_media_res "$out" "yes" "US" ""
     else
         write_media_res "$out" "no" "" ""
@@ -2961,7 +2975,12 @@ probe_reg_dmmtv() {
 probe_reg_hulujp() {
     local stack="$1" out="$2"
     local res code url
-    res=$(curl_s "$stack" "https://id.hulu.jp/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
+    res=$(curl_s "$stack" "https://id.hulu.jp/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" \
+        -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
+        -H "Accept-Language: ja,en-US;q=0.9,en;q=0.8" \
+        -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
+        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
+        -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
     code="${res%%|*}"; url="${res#*|}"
     if [[ -z "$code" || "$code" == "000" ]]; then
         [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
@@ -4943,10 +4962,10 @@ upload_report_image() {
     _img_curl() {
         local out=""
         if ((${#net_args[@]} > 0)); then
-            out=$(curl -q "${net_args[@]}" "$@" 2>/dev/null || true)
+            out=$(curl -q -A "$UA_CHROME" "${net_args[@]}" "$@" 2>/dev/null || true)
         fi
         if [[ -z "$out" ]]; then
-            out=$(curl -q "$@" 2>/dev/null || true)
+            out=$(curl -q -A "$UA_CHROME" "$@" 2>/dev/null || true)
         fi
         printf '%s' "$out"
     }
@@ -4967,10 +4986,10 @@ upload_report_image() {
         enc_url=$(jq -rn --arg u "$pv_url" '$u|@uri' 2>/dev/null || true)
         wsrv_url="https://wsrv.nl/?url=${enc_url}&output=png"
         if ((${#net_args[@]} > 0)); then
-            curl -q "${net_args[@]}" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
+            curl -q -A "$UA_CHROME" "${net_args[@]}" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
         fi
         if [[ ! -s "$png_path" ]]; then
-            curl -q -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
+            curl -q -A "$UA_CHROME" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
         fi
         if [[ -s "$png_path" ]]; then
             png_hdr=$(od -An -N4 -tx1 "$png_path" 2>/dev/null | tr -d ' \n' || true)
@@ -5009,7 +5028,7 @@ upload_report_image() {
     # 4. Delete transient SVG once PNG is hosted; otherwise fall back to transient SVG link
     if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
         if [[ -n "$pv_id" && -n "$pv_del" ]]; then
-            curl -q -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
+            curl -q -A "$UA_CHROME" -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
                 "${pv_api}/${pv_id}" >/dev/null 2>&1 || true
         fi
     elif [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then

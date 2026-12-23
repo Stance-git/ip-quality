@@ -34,9 +34,9 @@ if grep -qE '/root/|/home/[A-Za-z0-9._-]+/' "$TARGET"; then
     exit 1
 fi
 
-echo "[5/6] Verifying all runtime curl calls use -q (~/.curlrc isolation)..."
-if grep -nE '(^|[[:space:](])curl[[:space:]]' "$TARGET" | grep -vE '^[0-9]+:[[:space:]]*#|curl -q|command -v curl|install.*curl|apk add.*curl|pacman.*curl|brew install.*curl'; then
-    echo "FAIL: Found runtime curl call missing -q in $TARGET!" >&2
+echo "[5/6] Verifying all runtime curl calls use -q and explicit browser User-Agent (-A)..."
+if grep -nE '(^|[[:space:](])curl[[:space:]]' "$TARGET" | grep -vE '^[0-9]+:[[:space:]]*#|curl -q -A|command -v curl|install.*curl|apk add.*curl|pacman.*curl|brew install.*curl'; then
+    echo "FAIL: Found runtime curl call missing -q or -A in $TARGET!" >&2
     exit 1
 fi
 
