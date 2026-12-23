@@ -7,10 +7,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="$SCRIPT_DIR/ip.sh"
 
-echo "[1/5] Checking Bash syntax..."
+echo "[1/6] Checking Bash syntax..."
 bash -n "$TARGET"
 
-echo "[2/5] Running ShellCheck (if available)..."
+echo "[2/6] Running ShellCheck (if available)..."
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -S warning "$TARGET"
     echo "      ShellCheck passed with 0 warnings."
@@ -18,13 +18,13 @@ else
     echo "      ShellCheck not installed, skipping."
 fi
 
-echo "[3/5] Checking CLI --help (-h)..."
+echo "[3/6] Checking CLI --help (-h)..."
 help_out=$("$TARGET" -h)
 grep -q "IP QUALITY & STREAMING/AI UNLOCK CHECK SCRIPT" <<<"$help_out"
 grep -q "\-R <region>" <<<"$help_out"
 grep -q "\.svg" <<<"$help_out"
 
-echo "[4/5] Verifying absence of hardcoded credentials and personal paths..."
+echo "[4/6] Verifying absence of hardcoded credentials and personal paths..."
 if grep -v 'user:pass@host:port' "$TARGET" | grep -qE 'socks5h?://[^ "<>]+@'; then
     echo "FAIL: Found hardcoded proxy credentials in $TARGET!" >&2
     exit 1
@@ -34,10 +34,69 @@ if grep -qE '/root/|/home/[A-Za-z0-9._-]+/' "$TARGET"; then
     exit 1
 fi
 
-echo "[5/5] Verifying all runtime curl calls use -q (~/.curlrc isolation)..."
+echo "[5/6] Verifying all runtime curl calls use -q (~/.curlrc isolation)..."
 if grep -nE '(^|[[:space:](])curl[[:space:]]' "$TARGET" | grep -vE '^[0-9]+:[[:space:]]*#|curl -q|command -v curl|install.*curl|apk add.*curl|pacman.*curl|brew install.*curl'; then
     echo "FAIL: Found runtime curl call missing -q in $TARGET!" >&2
     exit 1
 fi
+
+echo "[6/6] Verifying 72-column strict boundary wrapping & Google/ISO lookup accuracy..."
+bash -c '
+set -euo pipefail
+TMP_LIB=$(mktemp)
+trap "rm -f \"$TMP_LIB\"" EXIT
+sed "\$d" "'"$TARGET"'" >"$TMP_LIB"
+# shellcheck disable=SC1090
+source "$TMP_LIB"
+
+# 1) Verify ISO-3 -> ISO-2 and Google SWML country_name_to_iso2 edge cases
+[[ "$(iso3_to_iso2 IRL)" == "IE" ]] || { echo "FAIL: IRL -> IE"; exit 1; }
+[[ "$(iso3_to_iso2 BLR)" == "BY" ]] || { echo "FAIL: BLR -> BY"; exit 1; }
+[[ "$(iso3_to_iso2 PRK)" == "KP" ]] || { echo "FAIL: PRK -> KP"; exit 1; }
+[[ "$(iso3_to_iso2 AUT)" == "AT" ]] || { echo "FAIL: AUT -> AT"; exit 1; }
+[[ "$(iso3_to_iso2 ARE)" == "AE" ]] || { echo "FAIL: ARE -> AE"; exit 1; }
+[[ "$(iso3_to_iso2 CHL)" == "CL" ]] || { echo "FAIL: CHL -> CL"; exit 1; }
+[[ "$(iso3_to_iso2 EST)" == "EE" ]] || { echo "FAIL: EST -> EE"; exit 1; }
+[[ "$(iso3_to_iso2 ISR)" == "IL" ]] || { echo "FAIL: ISR -> IL"; exit 1; }
+[[ "$(iso3_to_iso2 ZZZ)" == "" ]]   || { echo "FAIL: ZZZ -> empty"; exit 1; }
+
+[[ "$(country_name_to_iso2 "Homieĺ, Belarus")" == "BY" ]] || { echo "FAIL: Belarus"; exit 1; }
+[[ "$(country_name_to_iso2 "Ouro Preto - State of Minas Gerais, Brazil")" == "BR" ]] || { echo "FAIL: Brazil"; exit 1; }
+[[ "$(country_name_to_iso2 "Sham Shui Po - Hong Kong")" == "HK" ]] || { echo "FAIL: HK dash"; exit 1; }
+[[ "$(country_name_to_iso2 "Singapore 179098")" == "SG" ]] || { echo "FAIL: SG postal"; exit 1; }
+[[ "$(country_name_to_iso2 "Yangon, Myanmar (Burma)")" == "MM" ]] || { echo "FAIL: Myanmar (Burma)"; exit 1; }
+[[ "$(country_name_to_iso2 "Abidjan, Côte d’Ivoire")" == "CI" ]] || { echo "FAIL: Cote dIvoire"; exit 1; }
+
+# 2) Verify strict <= 72 display columns across CN & EN worst-case lines
+for lc in cn en; do
+    LANG_CODE="$lc"
+    init_lang
+    sample=$(
+        head_lbl="${L[head_title]}"
+        ip6_full="2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        if (($(display_width "${head_lbl}${ip6_full} (IPv6)") > 72)); then
+            head_lbl="${L[head_title_short]}"
+        fi
+        center_line_72 "${Font_B}${head_lbl}${Font_Cyan}${ip6_full} (IPv6)${Font_Suffix}"
+        center_line_72 "${L[head_time]}  ${L[head_ver]}"
+        [[ -n "${PROJECT_URL:-}" ]] && center_line_72 "${L[head_repo_lbl]}${Font_Cyan}${PROJECT_URL}${Font_Suffix}"
+        print_s1_wrapped "${L[s1_org]}" "Republican Unitary Telecommunication Enterprise Beltelecom Joint Stock Company" "$Font_Green"
+        print_s1_wrapped "${L[s1_l2]}" "177.152.*.*/20" "$Font_Green"
+        print_s1_wrapped "" "Companhia Itabirana Telecomunicações Ltda (一级分配/LACNIC)" "$Font_Green"
+        print_s1_wrapped "${L[s1_ggeo]}" "[BR] Ouro Preto - State of Minas Gerais, Federative Republic of Brazil" "$Font_Green"
+        render_score_bar "Scamalytics" "100" 100 20 60 100 13 "${L[r_vhigh]}"
+        if [[ "$lc" == "en" ]]; then
+            printf "${Font_Cyan}%s${Font_Yellow}Generic/Dynamic PTR (FCrDNS OK, spam risk)${Font_Suffix}\n" "${L[s6_rdns]}"
+        fi
+    )
+    while IFS= read -r ln; do
+        w=$(display_width "$ln")
+        if ((w > 72)); then
+            echo "FAIL [$lc]: line width $w > 72: $(clean_ansi "$ln")" >&2
+            exit 1
+        fi
+    done <<<"$sample"
+done
+'
 
 echo "All smoke checks passed!"

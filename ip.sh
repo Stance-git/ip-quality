@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-SCRIPT_VERSION="v2026.12.23"
+SCRIPT_VERSION="v2026.12.23.2"
+PROJECT_URL="https://github.com/Stance-git/ip-quality"
 
 if ((BASH_VERSINFO[0] < 4)); then
     echo "ERROR: Bash 4.0 or higher is required!" >&2
@@ -115,9 +116,11 @@ init_lang() {
         L[img_url]="Report Image: "
 
         L[head_title]="IP QUALITY & UNLOCK REPORT: "
+        L[head_title_short]="IP QUALITY REPORT: "
         L[head_ver]="Version: $SCRIPT_VERSION"
         L[head_time_raw]=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
         L[head_time]="Report Time: ${L[head_time_raw]}"
+        L[head_repo_lbl]="Project: "
 
         L[s1_title]="1. Basic Information"
         L[s1_asn]="ASN:                    "
@@ -216,9 +219,11 @@ init_lang() {
         L[img_url]="报告图片："
 
         L[head_title]="IP质量与解锁体检报告："
+        L[head_title_short]="IP质量报告："
         L[head_ver]="脚本版本：$SCRIPT_VERSION"
         L[head_time_raw]=$(TZ="Asia/Shanghai" date +"%Y-%m-%d %H:%M:%S CST")
         L[head_time]="报告时间：${L[head_time_raw]}"
+        L[head_repo_lbl]="项目地址："
 
         L[s1_title]="一、基础信息"
         L[s1_asn]="自治系统号：            "
@@ -303,7 +308,7 @@ init_lang() {
 
 show_help() {
     cat <<EOF
-IP QUALITY & STREAMING/AI UNLOCK CHECK SCRIPT ($SCRIPT_VERSION)
+IP QUALITY & STREAMING/AI UNLOCK CHECK SCRIPT ($SCRIPT_VERSION)${PROJECT_URL:+$'\n'Project: $PROJECT_URL}
 Usage:
   bash ip.sh [options]
 
@@ -468,14 +473,77 @@ clean_ansi() {
     printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g; s/\\\\033\\[[0-9;]*m//g; s/^[[:space:]]+//; s/[[:space:]]+$//'
 }
 
-# Calculate display width (ASCII=1, CJK=2) after stripping ANSI
+# Calculate exact terminal display width (ASCII/Latin/Cyrillic=1, combining=0, CJK/Fullwidth/Emoji=2)
+# Expands \033 escapes first so both literal ${Font_*} strings and raw ESC sequences are stripped cleanly.
 display_width() {
-    local clean
-    clean=$(printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g')
-    local bytes non_ascii
-    bytes=$(LC_ALL=C printf '%s' "$clean" | wc -c | tr -d ' ')
-    non_ascii=$(LC_ALL=C printf '%s' "$clean" | tr -dc '\340-\357' | wc -c | tr -d ' ')
-    echo $((bytes - non_ascii))
+    local expanded
+    expanded=$(printf '%b' "$1")
+    LC_ALL=C awk '
+    BEGIN {
+        for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+    }
+    function char_step(s, idx, slen,   b1, b2, b3) {
+        b1 = ord[substr(s, idx, 1)] + 0
+        if (b1 < 32 || b1 == 127) { STEP_LEN = 1; STEP_W = (b1 == 9 ? 1 : 0); return }
+        if (b1 < 128) { STEP_LEN = 1; STEP_W = 1; return }
+        if (b1 >= 192 && b1 < 224) {
+            STEP_LEN = (idx + 1 <= slen ? 2 : 1)
+            b2 = (STEP_LEN == 2 ? ord[substr(s, idx + 1, 1)] + 0 : 0)
+            STEP_W = (b1 == 204 || (b1 == 205 && b2 < 176)) ? 0 : 1
+            return
+        }
+        if (b1 >= 224 && b1 < 240) {
+            if (idx + 2 > slen) { STEP_LEN = 1; STEP_W = 1; return }
+            STEP_LEN = 3
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            b3 = ord[substr(s, idx + 2, 1)] + 0
+            if ((b1 == 226 && b2 == 128 && b3 >= 139 && b3 <= 143) ||
+                (b1 == 239 && b2 == 184 && b3 <= 143) ||
+                (b1 == 239 && b2 == 187 && b3 == 191)) { STEP_W = 0; return }
+            if ((b1 == 225 && (b2 == 132 || (b2 == 133 && b3 <= 159))) ||
+                (b1 == 226 && b2 >= 186) ||
+                (b1 >= 227 && b1 <= 233) ||
+                (b1 == 234 && (b2 <= 147 || b2 >= 176)) ||
+                (b1 >= 235 && b1 <= 236) ||
+                (b1 == 237 && b2 <= 158) ||
+                (b1 == 239 && ((b2 >= 164 && b2 <= 171) ||
+                               (b2 == 184 && b3 >= 144) ||
+                               (b2 == 185 && b3 <= 175) ||
+                               (b2 == 188 && b3 >= 129) ||
+                               (b2 == 189 && b3 <= 160) ||
+                               (b2 == 191 && b3 >= 160 && b3 <= 166)))) {
+                STEP_W = 2; return
+            }
+            STEP_W = 1; return
+        }
+        if (b1 >= 240) {
+            STEP_LEN = (idx + 3 <= slen ? 4 : 1)
+            STEP_W = 2; return
+        }
+        STEP_LEN = 1; STEP_W = 1
+    }
+    {
+        s = $0
+        slen = length(s)
+        idx = 1
+        while (idx <= slen) {
+            b1 = ord[substr(s, idx, 1)] + 0
+            if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
+                j = idx + 2
+                while (j <= slen) {
+                    ch = substr(s, j, 1)
+                    if ((ch >= "0" && ch <= "9") || ch == ";") j++
+                    else break
+                }
+                idx = j + 1
+                continue
+            }
+            char_step(s, idx, slen)
+            total += STEP_W
+            idx += STEP_LEN
+        }
+    }
+    END { print total + 0 }' <<<"$expanded"
 }
 
 center_line_72() {
@@ -492,26 +560,60 @@ wrap_text_cols() {
     local max_w="${1:-48}" text="$2"
     LC_ALL=C awk -v MAX_W="$max_w" '
     BEGIN {
-        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+    }
+    function char_step(s, idx, slen,   b1, b2, b3) {
+        b1 = ord[substr(s, idx, 1)] + 0
+        if (b1 < 32 || b1 == 127) { STEP_LEN = 1; STEP_W = (b1 == 9 ? 1 : 0); return }
+        if (b1 < 128) { STEP_LEN = 1; STEP_W = 1; return }
+        if (b1 >= 192 && b1 < 224) {
+            STEP_LEN = (idx + 1 <= slen ? 2 : 1)
+            b2 = (STEP_LEN == 2 ? ord[substr(s, idx + 1, 1)] + 0 : 0)
+            STEP_W = (b1 == 204 || (b1 == 205 && b2 < 176)) ? 0 : 1
+            return
+        }
+        if (b1 >= 224 && b1 < 240) {
+            if (idx + 2 > slen) { STEP_LEN = 1; STEP_W = 1; return }
+            STEP_LEN = 3
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            b3 = ord[substr(s, idx + 2, 1)] + 0
+            if ((b1 == 226 && b2 == 128 && b3 >= 139 && b3 <= 143) ||
+                (b1 == 239 && b2 == 184 && b3 <= 143) ||
+                (b1 == 239 && b2 == 187 && b3 == 191)) { STEP_W = 0; return }
+            if ((b1 == 225 && (b2 == 132 || (b2 == 133 && b3 <= 159))) ||
+                (b1 == 226 && b2 >= 186) ||
+                (b1 >= 227 && b1 <= 233) ||
+                (b1 == 234 && (b2 <= 147 || b2 >= 176)) ||
+                (b1 >= 235 && b1 <= 236) ||
+                (b1 == 237 && b2 <= 158) ||
+                (b1 == 239 && ((b2 >= 164 && b2 <= 171) ||
+                               (b2 == 184 && b3 >= 144) ||
+                               (b2 == 185 && b3 <= 175) ||
+                               (b2 == 188 && b3 >= 129) ||
+                               (b2 == 189 && b3 <= 160) ||
+                               (b2 == 191 && b3 >= 160 && b3 <= 166)))) {
+                STEP_W = 2; return
+            }
+            STEP_W = 1; return
+        }
+        if (b1 >= 240) {
+            STEP_LEN = (idx + 3 <= slen ? 4 : 1)
+            STEP_W = 2; return
+        }
+        STEP_LEN = 1; STEP_W = 1
     }
     {
         s = $0
+        gsub(/\r$/, "", s)
         slen = length(s)
         n = 0
         idx = 1
         while (idx <= slen) {
-            b1 = ord[substr(s, idx, 1)]
-            if (b1 < 128) { blen = 1; cw = 1 }
-            else if (b1 >= 192 && b1 < 224) { blen = 2; cw = 1 }
-            else if (b1 >= 224 && b1 < 240) {
-                blen = 3
-                b2 = ord[substr(s, idx + 1, 1)]
-                cw = (b1 == 226 && b2 == 128 ? 1 : 2)
-            } else { blen = 4; cw = 2 }
+            char_step(s, idx, slen)
             n++
-            ch[n] = substr(s, idx, blen)
-            w[n] = cw
-            idx += blen
+            ch[n] = substr(s, idx, STEP_LEN)
+            w[n] = STEP_W
+            idx += STEP_LEN
         }
         if (n == 0) { print ""; next }
 
@@ -520,19 +622,24 @@ wrap_text_cols() {
             cur_w = 0
             end_i = pos - 1
             last_sp = 0
+            last_open = 0
             last_brk = 0
             for (k = pos; k <= n; k++) {
                 if (cur_w + w[k] > MAX_W) break
                 cur_w += w[k]
                 end_i = k
                 if (ch[k] == " ") last_sp = k
-                else if (ch[k] == "," || ch[k] == "/" || ch[k] == "，" || ch[k] == "、") last_brk = k
+                else if (ch[k] == "(" || ch[k] == "[" || ch[k] == "（") last_open = k
+                else if (ch[k] == "," || ch[k] == "/" || ch[k] == "-" || ch[k] == ":" || ch[k] == "·" || ch[k] == "，" || ch[k] == "、") last_brk = k
             }
             if (end_i < pos) end_i = pos
             if (end_i < n) {
                 if (last_sp > pos) {
                     cut = last_sp - 1
                     next_pos = last_sp + 1
+                } else if (last_open > pos && (last_open - pos) >= 6) {
+                    cut = last_open - 1
+                    next_pos = last_open
                 } else if (last_brk >= pos && (last_brk - pos) >= 6) {
                     cut = last_brk
                     next_pos = last_brk + 1
@@ -566,7 +673,9 @@ print_s1_wrapped() {
         [[ -z "$cont_ind" ]] && cont_ind="$lead_ind"
     fi
     local lead_w=${#lead_ind}
-    local eff_w=$((max_w - lead_w))
+    local cont_w=${#cont_ind}
+    local max_ind_w=$((lead_w > cont_w ? lead_w : cont_w))
+    local eff_w=$((max_w - max_ind_w))
     ((eff_w < 16)) && eff_w=16
     local arrow_ansi="${Font_Yellow}${Font_B}->${Font_Suffix}${color}"
     local first=1 line out_line
@@ -626,23 +735,22 @@ generate_dms() {
 }
 
 # ----------------------------- Country Lookup Tables --------------------------
-# Map English country/territory name (from Gemini K4WWud, etc.) to ISO Alpha-2
-country_name_to_iso2() {
+# Internal single-token English/CLDR country/territory lookup -> ISO Alpha-2
+_match_country_iso2_token() {
     local raw="$1"
-    raw="${raw##*, }"
-    raw=$(printf '%s' "$raw" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    raw=$(printf '%s' "$raw" | sed -E "s/’/'/g; s/^[[:space:]]+//; s/[[:space:]]+$//")
     local key="${raw,,}"
     case "$key" in
         "usa"|"united states"|"united states of america"|"u.s."|"u.s.a."|"us") echo "US" ;;
         "uk"|"united kingdom"|"great britain"|"england"|"scotland"|"wales"|"northern ireland") echo "GB" ;;
         "japan") echo "JP" ;;
-        "china"|"people's republic of china"|"prc") echo "CN" ;;
-        "hong kong"|"hong kong sar") echo "HK" ;;
-        "macao"|"macau"|"macao sar"|"macau sar") echo "MO" ;;
+        "china"|"people's republic of china"|"prc"|"mainland china") echo "CN" ;;
+        "hong kong"|"hong kong sar"|"hong kong sar china") echo "HK" ;;
+        "macao"|"macau"|"macao sar"|"macau sar"|"macao sar china") echo "MO" ;;
         "taiwan"|"chinese taipei") echo "TW" ;;
         "singapore") echo "SG" ;;
         "south korea"|"republic of korea"|"korea") echo "KR" ;;
-        "north korea"|"democratic people's republic of korea") echo "KP" ;;
+        "north korea"|"democratic people's republic of korea"|"dprk") echo "KP" ;;
         "germany") echo "DE" ;;
         "france") echo "FR" ;;
         "netherlands"|"the netherlands"|"holland") echo "NL" ;;
@@ -675,23 +783,40 @@ country_name_to_iso2() {
         "israel") echo "IL" ;;
         "uae"|"united arab emirates") echo "AE" ;;
         "saudi arabia") echo "SA" ;;
-        "Iran"|"iran") echo "IR" ;;
+        "iran") echo "IR" ;;
+        "iraq") echo "IQ" ;;
         "syria") echo "SY" ;;
         "cuba") echo "CU" ;;
+        "qatar") echo "QA" ;;
+        "kuwait") echo "KW" ;;
+        "bahrain") echo "BH" ;;
+        "oman") echo "OM" ;;
+        "jordan") echo "JO" ;;
+        "lebanon") echo "LB" ;;
+        "yemen") echo "YE" ;;
+        "palestine"|"palestinian territories") echo "PS" ;;
+        "afghanistan") echo "AF" ;;
         "thailand") echo "TH" ;;
         "vietnam"|"viet nam") echo "VN" ;;
         "malaysia") echo "MY" ;;
         "indonesia") echo "ID" ;;
         "philippines"|"the philippines") echo "PH" ;;
         "cambodia") echo "KH" ;;
-        "myanmar"|"burma") echo "MM" ;;
+        "myanmar"|"burma"|"myanmar (burma)") echo "MM" ;;
         "laos") echo "LA" ;;
+        "brunei") echo "BN" ;;
+        "timor-leste"|"east timor") echo "TL" ;;
         "bangladesh") echo "BD" ;;
         "pakistan") echo "PK" ;;
         "sri lanka") echo "LK" ;;
         "nepal") echo "NP" ;;
+        "bhutan") echo "BT" ;;
+        "maldives") echo "MV" ;;
         "kazakhstan") echo "KZ" ;;
         "uzbekistan") echo "UZ" ;;
+        "kyrgyzstan") echo "KG" ;;
+        "tajikistan") echo "TJ" ;;
+        "turkmenistan") echo "TM" ;;
         "mongolia") echo "MN" ;;
         "brazil") echo "BR" ;;
         "argentina") echo "AR" ;;
@@ -699,11 +824,61 @@ country_name_to_iso2() {
         "mexico") echo "MX" ;;
         "colombia") echo "CO" ;;
         "peru") echo "PE" ;;
+        "venezuela") echo "VE" ;;
+        "uruguay") echo "UY" ;;
+        "paraguay") echo "PY" ;;
+        "bolivia") echo "BO" ;;
+        "ecuador") echo "EC" ;;
+        "costa rica") echo "CR" ;;
+        "panama") echo "PA" ;;
+        "dominican republic") echo "DO" ;;
+        "puerto rico") echo "PR" ;;
+        "guatemala") echo "GT" ;;
+        "el salvador") echo "SV" ;;
+        "honduras") echo "HN" ;;
+        "nicaragua") echo "NI" ;;
+        "jamaica") echo "JM" ;;
+        "bahamas"|"the bahamas") echo "BS" ;;
+        "barbados") echo "BB" ;;
+        "trinidad and tobago"|"trinidad & tobago") echo "TT" ;;
+        "cayman islands") echo "KY" ;;
+        "bermuda") echo "BM" ;;
+        "curaçao"|"curacao") echo "CW" ;;
+        "aruba") echo "AW" ;;
+        "u.s. virgin islands") echo "VI" ;;
+        "british virgin islands") echo "VG" ;;
         "south africa") echo "ZA" ;;
         "egypt") echo "EG" ;;
         "nigeria") echo "NG" ;;
         "kenya") echo "KE" ;;
         "morocco") echo "MA" ;;
+        "tunisia") echo "TN" ;;
+        "algeria") echo "DZ" ;;
+        "libya") echo "LY" ;;
+        "sudan") echo "SD" ;;
+        "south sudan") echo "SS" ;;
+        "ethiopia") echo "ET" ;;
+        "tanzania") echo "TZ" ;;
+        "uganda") echo "UG" ;;
+        "ghana") echo "GH" ;;
+        "senegal") echo "SN" ;;
+        "côte d'ivoire"|"cote d'ivoire"|"ivory coast") echo "CI" ;;
+        "cameroon") echo "CM" ;;
+        "angola") echo "AO" ;;
+        "mozambique") echo "MZ" ;;
+        "zambia") echo "ZM" ;;
+        "zimbabwe") echo "ZW" ;;
+        "botswana") echo "BW" ;;
+        "namibia") echo "NA" ;;
+        "mauritius") echo "MU" ;;
+        "madagascar") echo "MG" ;;
+        "rwanda") echo "RW" ;;
+        "congo - kinshasa"|"democratic republic of the congo"|"dr congo"|"drc") echo "CD" ;;
+        "congo - brazzaville"|"republic of the congo") echo "CG" ;;
+        "somalia") echo "SO" ;;
+        "mali") echo "ML" ;;
+        "seychelles") echo "SC" ;;
+        "réunion"|"reunion") echo "RE" ;;
         "iceland") echo "IS" ;;
         "estonia") echo "EE" ;;
         "latvia") echo "LV" ;;
@@ -712,12 +887,39 @@ country_name_to_iso2() {
         "slovenia") echo "SI" ;;
         "croatia") echo "HR" ;;
         "serbia") echo "RS" ;;
+        "bosnia and herzegovina"|"bosnia & herzegovina") echo "BA" ;;
+        "montenegro") echo "ME" ;;
+        "north macedonia"|"macedonia") echo "MK" ;;
+        "albania") echo "AL" ;;
+        "kosovo") echo "XK" ;;
         "moldova") echo "MD" ;;
         "georgia") echo "GE" ;;
         "armenia") echo "AM" ;;
         "azerbaijan") echo "AZ" ;;
         "cyprus") echo "CY" ;;
         "malta") echo "MT" ;;
+        "monaco") echo "MC" ;;
+        "liechtenstein") echo "LI" ;;
+        "andorra") echo "AD" ;;
+        "san marino") echo "SM" ;;
+        "vatican city") echo "VA" ;;
+        "gibraltar") echo "GI" ;;
+        "isle of man") echo "IM" ;;
+        "jersey") echo "JE" ;;
+        "guernsey") echo "GG" ;;
+        "faroe islands") echo "FO" ;;
+        "greenland") echo "GL" ;;
+        "åland islands"|"aland islands") echo "AX" ;;
+        "guam") echo "GU" ;;
+        "northern mariana islands") echo "MP" ;;
+        "fiji") echo "FJ" ;;
+        "papua new guinea") echo "PG" ;;
+        "new caledonia") echo "NC" ;;
+        "french polynesia") echo "PF" ;;
+        "samoa") echo "WS" ;;
+        "tonga") echo "TO" ;;
+        "vanuatu") echo "VU" ;;
+        "antarctica") echo "AQ" ;;
         *)
             if [[ ${#raw} -eq 2 && "$raw" =~ ^[A-Za-z]{2}$ ]]; then
                 echo "${raw^^}"
@@ -725,6 +927,82 @@ country_name_to_iso2() {
                 echo ""
             fi
             ;;
+    esac
+}
+
+# Map English/CLDR location string (from Gemini K4WWud, Google Search footer, etc.) to ISO Alpha-2
+country_name_to_iso2() {
+    local full="$1" cand res="" stripped
+    [[ -z "$full" ]] && { echo ""; return; }
+    cand="${full##*, }"
+    res=$(_match_country_iso2_token "$cand")
+    if [[ -z "$res" && "$cand" == *" - "* ]]; then
+        res=$(_match_country_iso2_token "${cand##* - }")
+    fi
+    if [[ -z "$res" ]]; then
+        stripped=$(printf '%s' "$cand" | sed -E 's/^[0-9-]+[[:space:]]+//; s/[[:space:]]+[0-9-]+$//')
+        [[ "$stripped" != "$cand" ]] && res=$(_match_country_iso2_token "$stripped")
+    fi
+    if [[ -z "$res" && "$stripped" == *" - "* ]]; then
+        res=$(_match_country_iso2_token "${stripped##* - }")
+    fi
+    echo "$res"
+}
+
+# Exact ISO 3166-1 Alpha-3 -> Alpha-2 lookup (used by Gemini WIZ country code; never slices first 2 chars)
+iso3_to_iso2() {
+    case "${1^^}" in
+        ABW) echo "AW" ;; AFG) echo "AF" ;; AGO) echo "AO" ;; AIA) echo "AI" ;; ALA) echo "AX" ;;
+        ALB) echo "AL" ;; AND) echo "AD" ;; ARE) echo "AE" ;; ARG) echo "AR" ;; ARM) echo "AM" ;;
+        ASM) echo "AS" ;; ATA) echo "AQ" ;; ATF) echo "TF" ;; ATG) echo "AG" ;; AUS) echo "AU" ;;
+        AUT) echo "AT" ;; AZE) echo "AZ" ;; BDI) echo "BI" ;; BEL) echo "BE" ;; BEN) echo "BJ" ;;
+        BES) echo "BQ" ;; BFA) echo "BF" ;; BGD) echo "BD" ;; BGR) echo "BG" ;; BHR) echo "BH" ;;
+        BHS) echo "BS" ;; BIH) echo "BA" ;; BLM) echo "BL" ;; BLR) echo "BY" ;; BLZ) echo "BZ" ;;
+        BMU) echo "BM" ;; BOL) echo "BO" ;; BRA) echo "BR" ;; BRB) echo "BB" ;; BRN) echo "BN" ;;
+        BTN) echo "BT" ;; BVT) echo "BV" ;; BWA) echo "BW" ;; CAF) echo "CF" ;; CAN) echo "CA" ;;
+        CCK) echo "CC" ;; CHE) echo "CH" ;; CHL) echo "CL" ;; CHN) echo "CN" ;; CIV) echo "CI" ;;
+        CMR) echo "CM" ;; COD) echo "CD" ;; COG) echo "CG" ;; COK) echo "CK" ;; COL) echo "CO" ;;
+        COM) echo "KM" ;; CPV) echo "CV" ;; CRI) echo "CR" ;; CUB) echo "CU" ;; CUW) echo "CW" ;;
+        CXR) echo "CX" ;; CYM) echo "KY" ;; CYP) echo "CY" ;; CZE) echo "CZ" ;; DEU) echo "DE" ;;
+        DJI) echo "DJ" ;; DMA) echo "DM" ;; DNK) echo "DK" ;; DOM) echo "DO" ;; DZA) echo "DZ" ;;
+        ECU) echo "EC" ;; EGY) echo "EG" ;; ERI) echo "ER" ;; ESH) echo "EH" ;; ESP) echo "ES" ;;
+        EST) echo "EE" ;; ETH) echo "ET" ;; FIN) echo "FI" ;; FJI) echo "FJ" ;; FLK) echo "FK" ;;
+        FRA) echo "FR" ;; FRO) echo "FO" ;; FSM) echo "FM" ;; GAB) echo "GA" ;; GBR) echo "GB" ;;
+        GEO) echo "GE" ;; GGY) echo "GG" ;; GHA) echo "GH" ;; GIB) echo "GI" ;; GIN) echo "GN" ;;
+        GLP) echo "GP" ;; GMB) echo "GM" ;; GNB) echo "GW" ;; GNQ) echo "GQ" ;; GRC) echo "GR" ;;
+        GRD) echo "GD" ;; GRL) echo "GL" ;; GTM) echo "GT" ;; GUF) echo "GF" ;; GUM) echo "GU" ;;
+        GUY) echo "GY" ;; HKG) echo "HK" ;; HMD) echo "HM" ;; HND) echo "HN" ;; HRV) echo "HR" ;;
+        HTI) echo "HT" ;; HUN) echo "HU" ;; IDN) echo "ID" ;; IMN) echo "IM" ;; IND) echo "IN" ;;
+        IOT) echo "IO" ;; IRL) echo "IE" ;; IRN) echo "IR" ;; IRQ) echo "IQ" ;; ISL) echo "IS" ;;
+        ISR) echo "IL" ;; ITA) echo "IT" ;; JAM) echo "JM" ;; JEY) echo "JE" ;; JOR) echo "JO" ;;
+        JPN) echo "JP" ;; KAZ) echo "KZ" ;; KEN) echo "KE" ;; KGZ) echo "KG" ;; KHM) echo "KH" ;;
+        KIR) echo "KI" ;; KNA) echo "KN" ;; KOR) echo "KR" ;; KWT) echo "KW" ;; LAO) echo "LA" ;;
+        LBN) echo "LB" ;; LBR) echo "LR" ;; LBY) echo "LY" ;; LCA) echo "LC" ;; LIE) echo "LI" ;;
+        LKA) echo "LK" ;; LSO) echo "LS" ;; LTU) echo "LT" ;; LUX) echo "LU" ;; LVA) echo "LV" ;;
+        MAC) echo "MO" ;; MAF) echo "MF" ;; MAR) echo "MA" ;; MCO) echo "MC" ;; MDA) echo "MD" ;;
+        MDG) echo "MG" ;; MDV) echo "MV" ;; MEX) echo "MX" ;; MHL) echo "MH" ;; MKD) echo "MK" ;;
+        MLI) echo "ML" ;; MLT) echo "MT" ;; MMR) echo "MM" ;; MNE) echo "ME" ;; MNG) echo "MN" ;;
+        MNP) echo "MP" ;; MOZ) echo "MZ" ;; MRT) echo "MR" ;; MSR) echo "MS" ;; MTQ) echo "MQ" ;;
+        MUS) echo "MU" ;; MWI) echo "MW" ;; MYS) echo "MY" ;; MYT) echo "YT" ;; NAM) echo "NA" ;;
+        NCL) echo "NC" ;; NER) echo "NE" ;; NFK) echo "NF" ;; NGA) echo "NG" ;; NIC) echo "NI" ;;
+        NIU) echo "NU" ;; NLD) echo "NL" ;; NOR) echo "NO" ;; NPL) echo "NP" ;; NRU) echo "NR" ;;
+        NZL) echo "NZ" ;; OMN) echo "OM" ;; PAK) echo "PK" ;; PAN) echo "PA" ;; PCN) echo "PN" ;;
+        PER) echo "PE" ;; PHL) echo "PH" ;; PLW) echo "PW" ;; PNG) echo "PG" ;; POL) echo "PL" ;;
+        PRI) echo "PR" ;; PRK) echo "KP" ;; PRT) echo "PT" ;; PRY) echo "PY" ;; PSE) echo "PS" ;;
+        PYF) echo "PF" ;; QAT) echo "QA" ;; REU) echo "RE" ;; ROU) echo "RO" ;; RUS) echo "RU" ;;
+        RWA) echo "RW" ;; SAU) echo "SA" ;; SDN) echo "SD" ;; SEN) echo "SN" ;; SGP) echo "SG" ;;
+        SGS) echo "GS" ;; SHN) echo "SH" ;; SJM) echo "SJ" ;; SLB) echo "SB" ;; SLE) echo "SL" ;;
+        SLV) echo "SV" ;; SMR) echo "SM" ;; SOM) echo "SO" ;; SPM) echo "PM" ;; SRB) echo "RS" ;;
+        SSD) echo "SS" ;; STP) echo "ST" ;; SUR) echo "SR" ;; SVK) echo "SK" ;; SVN) echo "SI" ;;
+        SWE) echo "SE" ;; SWZ) echo "SZ" ;; SXM) echo "SX" ;; SYC) echo "SC" ;; SYR) echo "SY" ;;
+        TCA) echo "TC" ;; TCD) echo "TD" ;; TGO) echo "TG" ;; THA) echo "TH" ;; TJK) echo "TJ" ;;
+        TKL) echo "TK" ;; TKM) echo "TM" ;; TLS) echo "TL" ;; TON) echo "TO" ;; TTO) echo "TT" ;;
+        TUN) echo "TN" ;; TUR) echo "TR" ;; TUV) echo "TV" ;; TWN) echo "TW" ;; TZA) echo "TZ" ;;
+        UGA) echo "UG" ;; UKR) echo "UA" ;; UMI) echo "UM" ;; URY) echo "UY" ;; USA) echo "US" ;;
+        UZB) echo "UZ" ;; VAT) echo "VA" ;; VCT) echo "VC" ;; VEN) echo "VE" ;; VGB) echo "VG" ;;
+        VIR) echo "VI" ;; VNM) echo "VN" ;; VUT) echo "VU" ;; WLF) echo "WF" ;; WSM) echo "WS" ;;
+        XKX) echo "XK" ;; YEM) echo "YE" ;; ZAF) echo "ZA" ;; ZMB) echo "ZM" ;; ZWE) echo "ZW" ;;
+        *) echo "" ;;
     esac
 }
 
@@ -743,19 +1021,48 @@ iso2_to_display_name() {
             IE) echo "Ireland" ;; BE) echo "Belgium" ;; PL) echo "Poland" ;; LU) echo "Luxembourg" ;;
             PT) echo "Portugal" ;; CZ) echo "Czechia" ;; RO) echo "Romania" ;; HU) echo "Hungary" ;;
             BG) echo "Bulgaria" ;; GR) echo "Greece" ;; SK) echo "Slovakia" ;; SI) echo "Slovenia" ;;
-            HR) echo "Croatia" ;; RS) echo "Serbia" ;; EE) echo "Estonia" ;; LV) echo "Latvia" ;;
-            LT) echo "Lithuania" ;; IS) echo "Iceland" ;; CY) echo "Cyprus" ;; MT) echo "Malta" ;;
+            HR) echo "Croatia" ;; RS) echo "Serbia" ;; BA) echo "Bosnia & Herzegovina" ;;
+            ME) echo "Montenegro" ;; MK) echo "North Macedonia" ;; AL) echo "Albania" ;; XK) echo "Kosovo" ;;
+            EE) echo "Estonia" ;; LV) echo "Latvia" ;; LT) echo "Lithuania" ;; IS) echo "Iceland" ;;
+            CY) echo "Cyprus" ;; MT) echo "Malta" ;; MC) echo "Monaco" ;; LI) echo "Liechtenstein" ;;
+            AD) echo "Andorra" ;; SM) echo "San Marino" ;; VA) echo "Vatican City" ;;
+            GI) echo "Gibraltar" ;; IM) echo "Isle of Man" ;; JE) echo "Jersey" ;; GG) echo "Guernsey" ;;
+            FO) echo "Faroe Islands" ;; GL) echo "Greenland" ;; AX) echo "Aland Islands" ;;
             MD) echo "Moldova" ;; GE) echo "Georgia" ;; AM) echo "Armenia" ;; AZ) echo "Azerbaijan" ;;
-            KZ) echo "Kazakhstan" ;; UZ) echo "Uzbekistan" ;; MN) echo "Mongolia" ;;
+            KZ) echo "Kazakhstan" ;; UZ) echo "Uzbekistan" ;; KG) echo "Kyrgyzstan" ;;
+            TJ) echo "Tajikistan" ;; TM) echo "Turkmenistan" ;; MN) echo "Mongolia" ;;
             TR) echo "Turkey" ;; IL) echo "Israel" ;; AE) echo "UAE" ;; SA) echo "Saudi Arabia" ;;
+            QA) echo "Qatar" ;; KW) echo "Kuwait" ;; BH) echo "Bahrain" ;; OM) echo "Oman" ;;
+            JO) echo "Jordan" ;; LB) echo "Lebanon" ;; IQ) echo "Iraq" ;; YE) echo "Yemen" ;;
+            PS) echo "Palestine" ;; AF) echo "Afghanistan" ;;
             IR) echo "Iran" ;; SY) echo "Syria" ;; CU) echo "Cuba" ;;
             TH) echo "Thailand" ;; VN) echo "Vietnam" ;; MY) echo "Malaysia" ;; ID) echo "Indonesia" ;;
             PH) echo "Philippines" ;; KH) echo "Cambodia" ;; MM) echo "Myanmar" ;; LA) echo "Laos" ;;
+            BN) echo "Brunei" ;; TL) echo "Timor-Leste" ;;
             PK) echo "Pakistan" ;; BD) echo "Bangladesh" ;; LK) echo "Sri Lanka" ;; NP) echo "Nepal" ;;
+            BT) echo "Bhutan" ;; MV) echo "Maldives" ;;
             BR) echo "Brazil" ;; AR) echo "Argentina" ;; MX) echo "Mexico" ;;
             CO) echo "Colombia" ;; CL) echo "Chile" ;; PE) echo "Peru" ;;
+            VE) echo "Venezuela" ;; UY) echo "Uruguay" ;; PY) echo "Paraguay" ;;
+            BO) echo "Bolivia" ;; EC) echo "Ecuador" ;; CR) echo "Costa Rica" ;; PA) echo "Panama" ;;
+            DO) echo "Dominican Republic" ;; PR) echo "Puerto Rico" ;; GT) echo "Guatemala" ;;
+            SV) echo "El Salvador" ;; HN) echo "Honduras" ;; NI) echo "Nicaragua" ;;
+            JM) echo "Jamaica" ;; BS) echo "Bahamas" ;; BB) echo "Barbados" ;; TT) echo "Trinidad & Tobago" ;;
+            KY) echo "Cayman Islands" ;; BM) echo "Bermuda" ;; CW) echo "Curacao" ;; AW) echo "Aruba" ;;
+            VI) echo "U.S. Virgin Islands" ;; VG) echo "British Virgin Islands" ;;
+            GU) echo "Guam" ;; MP) echo "Northern Mariana Islands" ;; FJ) echo "Fiji" ;;
+            PG) echo "Papua New Guinea" ;; NC) echo "New Caledonia" ;; PF) echo "French Polynesia" ;;
+            WS) echo "Samoa" ;; TO) echo "Tonga" ;; VU) echo "Vanuatu" ;;
             ZA) echo "South Africa" ;; EG) echo "Egypt" ;; NG) echo "Nigeria" ;;
-            KE) echo "Kenya" ;; MA) echo "Morocco" ;; EU) echo "European Union" ;;
+            KE) echo "Kenya" ;; MA) echo "Morocco" ;; TN) echo "Tunisia" ;; DZ) echo "Algeria" ;;
+            LY) echo "Libya" ;; SD) echo "Sudan" ;; SS) echo "South Sudan" ;; ET) echo "Ethiopia" ;;
+            TZ) echo "Tanzania" ;; UG) echo "Uganda" ;; GH) echo "Ghana" ;; SN) echo "Senegal" ;;
+            CI) echo "Cote d'Ivoire" ;; CM) echo "Cameroon" ;; AO) echo "Angola" ;; MZ) echo "Mozambique" ;;
+            ZM) echo "Zambia" ;; ZW) echo "Zimbabwe" ;; BW) echo "Botswana" ;; NA) echo "Namibia" ;;
+            MU) echo "Mauritius" ;; MG) echo "Madagascar" ;; RW) echo "Rwanda" ;;
+            CD) echo "DR Congo" ;; CG) echo "Republic of the Congo" ;;
+            SO) echo "Somalia" ;; ML) echo "Mali" ;; SC) echo "Seychelles" ;; RE) echo "Reunion" ;;
+            AQ) echo "Antarctica" ;; EU) echo "European Union" ;;
             *) echo "$cc" ;;
         esac
     else
@@ -771,19 +1078,48 @@ iso2_to_display_name() {
             IE) echo "爱尔兰" ;; BE) echo "比利时" ;; PL) echo "波兰" ;; LU) echo "卢森堡" ;;
             PT) echo "葡萄牙" ;; CZ) echo "捷克" ;; RO) echo "罗马尼亚" ;; HU) echo "匈牙利" ;;
             BG) echo "保加利亚" ;; GR) echo "希腊" ;; SK) echo "斯洛伐克" ;; SI) echo "斯洛文尼亚" ;;
-            HR) echo "克罗地亚" ;; RS) echo "塞尔维亚" ;; EE) echo "爱沙尼亚" ;; LV) echo "拉脱维亚" ;;
-            LT) echo "立陶宛" ;; IS) echo "冰岛" ;; CY) echo "塞浦路斯" ;; MT) echo "马耳他" ;;
+            HR) echo "克罗地亚" ;; RS) echo "塞尔维亚" ;; BA) echo "波黑" ;;
+            ME) echo "黑山" ;; MK) echo "北马其顿" ;; AL) echo "阿尔巴尼亚" ;; XK) echo "科索沃" ;;
+            EE) echo "爱沙尼亚" ;; LV) echo "拉脱维亚" ;; LT) echo "立陶宛" ;; IS) echo "冰岛" ;;
+            CY) echo "塞浦路斯" ;; MT) echo "马耳他" ;; MC) echo "摩纳哥" ;; LI) echo "列支敦士登" ;;
+            AD) echo "安道尔" ;; SM) echo "圣马力诺" ;; VA) echo "梵蒂冈" ;;
+            GI) echo "直布罗陀" ;; IM) echo "马恩岛" ;; JE) echo "泽西岛" ;; GG) echo "根西岛" ;;
+            FO) echo "法罗群岛" ;; GL) echo "格陵兰" ;; AX) echo "奥兰群岛" ;;
             MD) echo "摩尔多瓦" ;; GE) echo "格鲁吉亚" ;; AM) echo "亚美尼亚" ;; AZ) echo "阿塞拜疆" ;;
-            KZ) echo "哈萨克斯坦" ;; UZ) echo "乌兹别克斯坦" ;; MN) echo "蒙古" ;;
+            KZ) echo "哈萨克斯坦" ;; UZ) echo "乌兹别克斯坦" ;; KG) echo "吉尔吉斯斯坦" ;;
+            TJ) echo "塔吉克斯坦" ;; TM) echo "土库曼斯坦" ;; MN) echo "蒙古" ;;
             TR) echo "土耳其" ;; IL) echo "以色列" ;; AE) echo "阿联酋" ;; SA) echo "沙特阿拉伯" ;;
+            QA) echo "卡塔尔" ;; KW) echo "科威特" ;; BH) echo "巴林" ;; OM) echo "阿曼" ;;
+            JO) echo "约旦" ;; LB) echo "黎巴嫩" ;; IQ) echo "伊拉克" ;; YE) echo "也门" ;;
+            PS) echo "巴勒斯坦" ;; AF) echo "阿富汗" ;;
             IR) echo "伊朗" ;; SY) echo "叙利亚" ;; CU) echo "古巴" ;;
             TH) echo "泰国" ;; VN) echo "越南" ;; MY) echo "马来西亚" ;; ID) echo "印度尼西亚" ;;
             PH) echo "菲律宾" ;; KH) echo "柬埔寨" ;; MM) echo "缅甸" ;; LA) echo "老挝" ;;
+            BN) echo "文莱" ;; TL) echo "东帝汶" ;;
             PK) echo "巴基斯坦" ;; BD) echo "孟加拉国" ;; LK) echo "斯里兰卡" ;; NP) echo "尼泊尔" ;;
+            BT) echo "不丹" ;; MV) echo "马尔代夫" ;;
             BR) echo "巴西" ;; AR) echo "阿根廷" ;; MX) echo "墨西哥" ;;
             CO) echo "哥伦比亚" ;; CL) echo "智利" ;; PE) echo "秘鲁" ;;
+            VE) echo "委内瑞拉" ;; UY) echo "乌拉圭" ;; PY) echo "巴拉圭" ;;
+            BO) echo "玻利维亚" ;; EC) echo "厄瓜多尔" ;; CR) echo "哥斯达黎加" ;; PA) echo "巴拿马" ;;
+            DO) echo "多米尼加" ;; PR) echo "波多黎各" ;; GT) echo "危地马拉" ;;
+            SV) echo "萨尔瓦多" ;; HN) echo "洪都拉斯" ;; NI) echo "尼加拉瓜" ;;
+            JM) echo "牙买加" ;; BS) echo "巴哈马" ;; BB) echo "巴巴多斯" ;; TT) echo "特立尼达和多巴哥" ;;
+            KY) echo "开曼群岛" ;; BM) echo "百慕大" ;; CW) echo "库拉索" ;; AW) echo "阿鲁巴" ;;
+            VI) echo "美属维尔京群岛" ;; VG) echo "英属维尔京群岛" ;;
+            GU) echo "关岛" ;; MP) echo "北马里亚纳群岛" ;; FJ) echo "斐济" ;;
+            PG) echo "巴布亚新几内亚" ;; NC) echo "新喀里多尼亚" ;; PF) echo "法属波利尼西亚" ;;
+            WS) echo "萨摩亚" ;; TO) echo "汤加" ;; VU) echo "瓦努阿图" ;;
             ZA) echo "南非" ;; EG) echo "埃及" ;; NG) echo "尼日利亚" ;;
-            KE) echo "肯尼亚" ;; MA) echo "摩洛哥" ;; EU) echo "欧盟" ;;
+            KE) echo "肯尼亚" ;; MA) echo "摩洛哥" ;; TN) echo "突尼斯" ;; DZ) echo "阿尔及利亚" ;;
+            LY) echo "利比亚" ;; SD) echo "苏丹" ;; SS) echo "南苏丹" ;; ET) echo "埃塞俄比亚" ;;
+            TZ) echo "坦桑尼亚" ;; UG) echo "乌干达" ;; GH) echo "加纳" ;; SN) echo "塞内加尔" ;;
+            CI) echo "科特迪瓦" ;; CM) echo "喀麦隆" ;; AO) echo "安哥拉" ;; MZ) echo "莫桑比克" ;;
+            ZM) echo "赞比亚" ;; ZW) echo "津巴布韦" ;; BW) echo "博茨瓦纳" ;; NA) echo "纳米比亚" ;;
+            MU) echo "毛里求斯" ;; MG) echo "马达加斯加" ;; RW) echo "卢旺达" ;;
+            CD) echo "刚果(金)" ;; CG) echo "刚果(布)" ;;
+            SO) echo "索马里" ;; ML) echo "马里" ;; SC) echo "塞舌尔" ;; RE) echo "留尼汪" ;;
+            AQ) echo "南极洲" ;; EU) echo "欧盟" ;;
             *) echo "$cc" ;;
         esac
     fi
@@ -2044,7 +2380,9 @@ probe_media_youtube() {
     fi
     local reg
     reg=$(printf '%s' "$body" | grep -oE '"(INNERTUBE_CONTEXT_GL|contentRegion)":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
-    if [[ "$body" == *"Premium is not available in your country"* ]]; then
+    if [[ "$body" == *"google.com/sorry"* || "$body" == *"g-recaptcha"* ]]; then
+        write_media_res "$out" "captcha" "$reg" ""
+    elif [[ "$body" == *"Premium is not available in your country"* ]]; then
         write_media_res "$out" "noprem" "$reg" ""
     elif [[ "$body" == *"ad-free"* || "$body" == *"YouTube Premium"* ]]; then
         write_media_res "$out" "yes" "$reg" "$mth"
@@ -2241,53 +2579,100 @@ probe_ai_claude() {
     fi
 }
 
-# Google Gemini exact SWML region & unlock check via batchexecute?rpcids=K4WWud
+# Google Gemini exact SWML region & real /app unlock check
 probe_ai_gemini() {
     local stack="$1" out="$2"
     local mth
     mth=$(check_dns_unlock_method "gemini.google.com")
-    local raw kline loc_str="" cc=""
-    raw=$(curl_s "$stack" "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=K4WWud" \
-        -sS --max-time 10 \
-        --data-urlencode 'f.req=[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]' 2>/dev/null || true)
-    if [[ -z "$raw" ]]; then
-        write_media_res "$out" "bad" "" "" ""
-        return
-    fi
-    kline=$(printf '%s\n' "$raw" | grep '"K4WWud"' | head -n 1)
-    if [[ -n "$kline" ]]; then
-        loc_str=$(printf '%s' "$kline" | jq -r '.[0][2] | fromjson | .[0][0] // empty' 2>/dev/null || true)
-        if [[ -z "$loc_str" ]]; then
-            loc_str=$(printf '%s' "$kline" | sed -n 's/.*\[\[\\"\([^\\"]*\)\\",\\"SWML_DESCRIPTION.*/\1/p')
+    local consent_ck="CONSENT=YES+cb.20220301-11-p0.en+FX+700"
+    local k4_f="${out}.k4" app_f="${out}.app"
+
+    (
+        curl_s "$stack" "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=K4WWud&hl=en" \
+            -sS --max-time 10 -A "$UA_CHROME" \
+            -H "Accept-Language: en-US,en;q=0.9" \
+            -b "$consent_ck" \
+            --data-urlencode 'f.req=[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]' >"$k4_f" 2>/dev/null || true
+    ) &
+    (
+        curl_s "$stack" "https://gemini.google.com/app?hl=en" \
+            -sSL --max-time 10 -A "$UA_CHROME" \
+            -H "Accept-Language: en-US,en;q=0.9" \
+            -b "$consent_ck" \
+            -w "\n_CODE_:%{http_code}|_URL_:%{url_effective}" >"$app_f" 2>/dev/null || true
+    ) &
+    wait
+
+    local raw="" app_raw="" kline="" loc_str="" cc="" a3="" app_meta="" app_code="" app_url=""
+    [[ -f "$k4_f" ]] && raw=$(cat "$k4_f")
+    [[ -f "$app_f" ]] && app_raw=$(cat "$app_f")
+    rm -f "$k4_f" "$app_f"
+
+    if [[ -n "$raw" ]]; then
+        kline=$(printf '%s\n' "$raw" | grep '"K4WWud"' | head -n 1)
+        if [[ -n "$kline" ]]; then
+            loc_str=$(printf '%s' "$kline" | jq -r '.[] | select(.[0]=="wrb.fr" and .[1]=="K4WWud") | .[2] | fromjson | .[0][0] // empty' 2>/dev/null | head -n 1 || true)
+            if [[ -z "$loc_str" ]]; then
+                loc_str=$(printf '%s' "$kline" | sed -n 's/.*\[\[\\"\([^\\"]*\)\\",\\"SWML_DESCRIPTION.*/\1/p' | head -n 1)
+            fi
         fi
     fi
-    if [[ -z "$loc_str" ]]; then
+
+    if [[ -n "$app_raw" ]]; then
+        app_meta=$(printf '%s\n' "$app_raw" | grep '^_CODE_:' | tail -n 1 | tr -d '\r')
+        if [[ "$app_meta" =~ ^_CODE_:([0-9]+)\|_URL_:(.*)$ ]]; then
+            app_code="${BASH_REMATCH[1]}"
+            app_url="${BASH_REMATCH[2]}"
+        fi
+        a3=$(printf '%s' "$app_raw" | grep -oE ',2,1,200,"[A-Z]{3}"' | head -n 1 | cut -d'"' -f2)
+    fi
+
+    local cc_loc="" cc_a3=""
+    [[ -n "$loc_str" ]] && cc_loc=$(country_name_to_iso2 "$loc_str")
+    [[ -n "$a3" ]] && cc_a3=$(iso3_to_iso2 "$a3")
+    cc="${cc_loc:-$cc_a3}"
+
+    # Fallback to Google homepage footer if Gemini SWML and WIZ country were both unavailable
+    if [[ -z "$loc_str" && -z "$cc" ]]; then
+        local g_home g_foot
+        g_home=$(curl_s "$stack" "https://www.google.com/?hl=en" -sSL --max-time 6 -A "$UA_CHROME" \
+            -H "Accept-Language: en-US,en;q=0.9" -b "$consent_ck" 2>/dev/null || true)
+        g_foot=$(printf '%s' "$g_home" | sed -n 's/.*class="[^"]*O3yKUb[^"]*"[^>]*>[[:space:]]*\([^<]*\)[[:space:]]*<.*/\1/p' | head -n 1)
+        if [[ -n "$g_foot" ]]; then
+            loc_str="$g_foot"
+            cc=$(country_name_to_iso2 "$loc_str")
+        fi
+    fi
+
+    loc_str=$(printf '%s' "$loc_str" | tr -d '\r\n' | tr '|' '/' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    if [[ -z "$loc_str" && -n "$cc" ]]; then
+        loc_str=$(LANG_CODE="en" iso2_to_display_name "$cc")
+    fi
+
+    if [[ -z "$loc_str" && ( -z "$app_code" || "$app_code" == "000" ) ]]; then
         write_media_res "$out" "bad" "" "" ""
         return
     fi
 
-    cc=$(country_name_to_iso2 "$loc_str")
-    # Fallback to gemini homepage alpha-3 if territory string wasn't mapped
-    if [[ -z "$cc" ]]; then
-        local g_html a3
-        g_html=$(curl_s "$stack" "https://gemini.google.com/" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-        a3=$(printf '%s' "$g_html" | grep -oE ',2,1,200,"[A-Z]{3}"' | head -n 1 | cut -d'"' -f2)
-        case "$a3" in
-            USA) cc="US" ;; GBR) cc="GB" ;; JPN) cc="JP" ;; CHN) cc="CN" ;; HKG) cc="HK" ;;
-            MAC) cc="MO" ;; TWN) cc="TW" ;; SGP) cc="SG" ;; KOR) cc="KR" ;; DEU) cc="DE" ;;
-            FRA) cc="FR" ;; NLD) cc="NL" ;; CAN) cc="CA" ;; AUS) cc="AU" ;; RUS) cc="RU" ;;
-            *) cc="${a3:0:2}" ;;
+    if [[ "$cc" == "CN" || "$app_url" == *"google.cn"* ]]; then
+        write_media_res "$out" "cn" "CN" "" "$loc_str"
+    elif [[ "$app_url" == *"google.com/sorry"* || "$raw" == *"google.com/sorry"* || "$app_code" == "429" ]]; then
+        write_media_res "$out" "captcha" "$cc" "" "$loc_str"
+    elif [[ "$app_url" == *"/faq"* || "$app_url" == *"unavailable"* || "$app_url" == *"support.google.com"* || "$app_code" == "403" || "$app_code" == "451" ]]; then
+        write_media_res "$out" "no" "$cc" "" "$loc_str"
+    else
+        case "$cc" in
+            HK|MO|RU|BY|IR|KP|SY|CU)
+                write_media_res "$out" "no" "$cc" "" "$loc_str" ;;
+            *)
+                if [[ -n "$loc_str" || "$app_code" == "200" ]]; then
+                    write_media_res "$out" "yes" "$cc" "$mth" "$loc_str"
+                else
+                    write_media_res "$out" "bad" "$cc" "" "$loc_str"
+                fi
+                ;;
         esac
     fi
-
-    case "$cc" in
-        CN)
-            write_media_res "$out" "cn" "CN" "" "$loc_str" ;;
-        HK|MO|RU|BY|IR|KP|SY|CU)
-            write_media_res "$out" "no" "$cc" "" "$loc_str" ;;
-        *)
-            write_media_res "$out" "yes" "$cc" "$mth" "$loc_str" ;;
-    esac
 }
 
 probe_ai_grok() {
@@ -4022,7 +4407,7 @@ render_score_bar() {
     if ((val >= p4)); then
         local denom=$((p5 - p4))
         ((denom <= 0)) && denom=1
-        tmplen=$((49 + 15 * (val - p4) / denom - lbl_w))
+        tmplen=$((49 + 14 * (val - p4) / denom - lbl_w))
     elif ((val >= p3)); then
         local denom=$((p4 - p3))
         ((denom <= 0)) && denom=1
@@ -4034,7 +4419,7 @@ render_score_bar() {
         tmplen=0
     fi
     ((tmplen < 2)) && tmplen=2
-    ((tmplen > 64 - lbl_w)) && tmplen=$((64 - lbl_w))
+    ((tmplen > 63 - lbl_w)) && tmplen=$((63 - lbl_w))
 
     local tmp
     tmp=$(printf '%*s' "$tmplen" '')
@@ -4080,7 +4465,7 @@ render_report_svg() {
     local win_title="$1" out_svg="$2"
     LC_ALL=C awk -v TITLE="$win_title" '
     BEGIN {
-        for (i = 0; i < 256; i++) {
+        for (i = 1; i < 256; i++) {
             ord[sprintf("%c", i)] = i
         }
         CELL_W = 8.4
@@ -4101,11 +4486,51 @@ render_report_svg() {
         gsub(/"/, "\\&quot;", r)
         return r
     }
-    function line_cols(s,   slen, idx, col, b1, b2, j, ch, blen, cw) {
+    function char_step(s, idx, slen,   b1, b2, b3) {
+        b1 = ord[substr(s, idx, 1)] + 0
+        if (b1 < 32 || b1 == 127) { STEP_LEN = 1; STEP_W = (b1 == 9 ? 1 : 0); return }
+        if (b1 < 128) { STEP_LEN = 1; STEP_W = 1; return }
+        if (b1 >= 192 && b1 < 224) {
+            STEP_LEN = (idx + 1 <= slen ? 2 : 1)
+            b2 = (STEP_LEN == 2 ? ord[substr(s, idx + 1, 1)] + 0 : 0)
+            STEP_W = (b1 == 204 || (b1 == 205 && b2 < 176)) ? 0 : 1
+            return
+        }
+        if (b1 >= 224 && b1 < 240) {
+            if (idx + 2 > slen) { STEP_LEN = 1; STEP_W = 1; return }
+            STEP_LEN = 3
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            b3 = ord[substr(s, idx + 2, 1)] + 0
+            if ((b1 == 226 && b2 == 128 && b3 >= 139 && b3 <= 143) ||
+                (b1 == 239 && b2 == 184 && b3 <= 143) ||
+                (b1 == 239 && b2 == 187 && b3 == 191)) { STEP_W = 0; return }
+            if ((b1 == 225 && (b2 == 132 || (b2 == 133 && b3 <= 159))) ||
+                (b1 == 226 && b2 >= 186) ||
+                (b1 >= 227 && b1 <= 233) ||
+                (b1 == 234 && (b2 <= 147 || b2 >= 176)) ||
+                (b1 >= 235 && b1 <= 236) ||
+                (b1 == 237 && b2 <= 158) ||
+                (b1 == 239 && ((b2 >= 164 && b2 <= 171) ||
+                               (b2 == 184 && b3 >= 144) ||
+                               (b2 == 185 && b3 <= 175) ||
+                               (b2 == 188 && b3 >= 129) ||
+                               (b2 == 189 && b3 <= 160) ||
+                               (b2 == 191 && b3 >= 160 && b3 <= 166)))) {
+                STEP_W = 2; return
+            }
+            STEP_W = 1; return
+        }
+        if (b1 >= 240) {
+            STEP_LEN = (idx + 3 <= slen ? 4 : 1)
+            STEP_W = 2; return
+        }
+        STEP_LEN = 1; STEP_W = 1
+    }
+    function line_cols(s,   slen, idx, col, b1, j, ch) {
         slen = length(s)
         idx = 1; col = 0
         while (idx <= slen) {
-            b1 = ord[substr(s, idx, 1)]
+            b1 = ord[substr(s, idx, 1)] + 0
             if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
                 j = idx + 2
                 while (j <= slen) {
@@ -4116,15 +4541,9 @@ render_report_svg() {
                 idx = j + 1
                 continue
             }
-            if (b1 < 128) { blen = 1; cw = 1 }
-            else if (b1 >= 192 && b1 < 224) { blen = 2; cw = 1 }
-            else if (b1 >= 224 && b1 < 240) {
-                blen = 3
-                b2 = ord[substr(s, idx + 1, 1)]
-                cw = (b1 == 226 && b2 == 128 ? 1 : 2)
-            } else { blen = 4; cw = 2 }
-            col += cw
-            idx += blen
+            char_step(s, idx, slen)
+            col += STEP_W
+            idx += STEP_LEN
         }
         return col
     }
@@ -4213,17 +4632,9 @@ render_report_svg() {
                     continue
                 }
 
-                if (b1 < 128) {
-                    blen = 1; cw = 1
-                } else if (b1 >= 192 && b1 < 224) {
-                    blen = 2; cw = 1
-                } else if (b1 >= 224 && b1 < 240) {
-                    blen = 3
-                    b2 = ord[substr(s, idx + 1, 1)]
-                    cw = (b1 == 226 && b2 == 128 ? 1 : 2)
-                } else {
-                    blen = 4; cw = 2
-                }
+                char_step(s, idx, slen)
+                blen = STEP_LEN
+                cw = STEP_W
 
                 n_ch++
                 c_ch[n_ch] = substr(s, idx, blen)
@@ -4716,10 +5127,18 @@ inspect_ip() {
     map_url=""
     [[ -n "$lat" && -n "$lon" ]] && map_url="https://maps.google.com/?q=${lat},${lon}"
 
-    # Gemini Google Geo
+    # Gemini Google Geo (with YouTube region fallback if Gemini was unreachable)
     local gem_cc="" gem_loc=""
     if [[ -f "$dir/a_gemini" ]]; then
         IFS='|' read -r _ gem_cc _ gem_loc <"$dir/a_gemini"
+    fi
+    if [[ -z "$gem_loc" && -f "$dir/m_youtube" ]]; then
+        local yt_st="" yt_cc=""
+        IFS='|' read -r yt_st yt_cc _ _ <"$dir/m_youtube"
+        if [[ "$yt_st" == "cn" || -n "$yt_cc" ]]; then
+            gem_cc="${yt_cc:-CN}"
+            gem_loc="$(LANG_CODE="en" iso2_to_display_name "$gem_cc") (YouTube)"
+        fi
     fi
 
     # Native vs Broadcast (Authoritative RIR primary/subnet country vs actual GeoIP country)
@@ -4957,8 +5376,14 @@ inspect_ip() {
     if [[ "$lease_matched" == "true" && -n "$lease_name" ]]; then
         if [[ $FULL_IP -eq 1 && -n "$lease_mnt" ]]; then
             lease_tag_txt="${L[s1_lease_tag]}: ${lease_name} · ${lease_mnt}"
+            if (($(display_width " ${lease_tag_txt} ") > 48)); then
+                lease_tag_txt="${L[s1_lease_tag]}: ${lease_name}"
+            fi
         else
             lease_tag_txt="${L[s1_lease_tag]}: ${lease_name}"
+        fi
+        if (($(display_width " ${lease_tag_txt} ") > 48)); then
+            lease_tag_txt="$(wrap_text_cols 44 "$lease_tag_txt" | head -n 1).."
         fi
         [[ -n "$l2_plain" ]] && l2_plain+=" [${lease_tag_txt}]" || l2_plain="[${lease_tag_txt}]"
     fi
@@ -5051,8 +5476,15 @@ inspect_ip() {
     report=$(
         # Header
         printf '%72s\n' '' | tr ' ' '#'
-        center_line_72 "${Font_B}${L[head_title]}${Font_Cyan}${ip_disp} (IPv${stack})${Font_Suffix}"
+        local head_lbl="${L[head_title]}"
+        if (($(display_width "${head_lbl}${ip_disp} (IPv${stack})") > 72)); then
+            head_lbl="${L[head_title_short]}"
+        fi
+        center_line_72 "${Font_B}${head_lbl}${Font_Cyan}${ip_disp} (IPv${stack})${Font_Suffix}"
         center_line_72 "${L[head_time]}  ${L[head_ver]}"
+        if [[ -n "$PROJECT_URL" ]]; then
+            center_line_72 "${L[head_repo_lbl]}${Font_Cyan}${PROJECT_URL}${Font_Suffix}"
+        fi
         printf '%72s\n' '' | tr ' ' '#'
 
         # Section 1: Basic Information
@@ -5114,6 +5546,13 @@ inspect_ip() {
         if [[ -n "$gem_loc" ]]; then
             if [[ "$gem_cc" == "CN" && "$cc" != "CN" ]]; then
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}"
+            elif [[ -n "$gem_cc" && -n "$cc" && "$gem_cc" != "$cc" ]]; then
+                case "$gem_cc" in
+                    CN|HK|MO|RU|BY|IR|KP|SY|CU)
+                        print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}" ;;
+                    *)
+                        print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "$Font_Yellow" ;;
+                esac
             else
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc:-?}] ${gem_loc}" "$Font_Green"
             fi
@@ -5415,7 +5854,7 @@ inspect_ip() {
                     if [[ "$LANG_CODE" == "en" ]]; then
                         case "$fc_st" in
                             pass)         printf "${Font_Green}Pass (FCrDNS forward & reverse verified)${Font_Suffix}\n" ;;
-                            dyn)          printf "${Font_Yellow}Generic/Dynamic PTR (FCrDNS matched, may trigger spam filter)${Font_Suffix}\n" ;;
+                            dyn)          printf "${Font_Yellow}Generic/Dynamic PTR (FCrDNS OK, spam risk)${Font_Suffix}\n" ;;
                             mismatch_dyn) printf "${Font_Yellow}Generic PTR & Forward Mismatch${Font_Suffix}\n" ;;
                             mismatch)     printf "${Font_Yellow}Unverified (PTR exists, forward A/AAAA mismatch)${Font_Suffix}\n" ;;
                             *)            printf "${Font_Red}Missing PTR (Direct Port 25 mail likely rejected)${Font_Suffix}\n" ;;
@@ -5629,6 +6068,7 @@ inspect_ip() {
 
         jq -cn \
             --arg ver "$SCRIPT_VERSION" \
+            --arg project_url "$PROJECT_URL" \
             --arg time "${L[head_time_raw]}" \
             --arg ip "$ip_disp" \
             --arg stack "IPv${stack}" \
@@ -5662,7 +6102,7 @@ inspect_ip() {
             --argjson bl_marked "$bl_m" \
             --argjson bl_listed "$bl_b" \
             '{
-                head: { version: $ver, time: $time, ip: $ip, stack: $stack, imageUrl: (if $img_url=="" then null else $img_url end) },
+                head: ({ version: $ver } + (if $project_url=="" then {} else { projectUrl: $project_url } end) + { time: $time, ip: $ip, stack: $stack, imageUrl: (if $img_url=="" then null else $img_url end) }),
                 basic: {
                     asn: (if $asn=="" then null else ("AS"+$asn) end),
                     organization: (if $org=="" then null else $org end),
