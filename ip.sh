@@ -487,6 +487,117 @@ center_line_72() {
     printf "%*s%b\n" "$pad" "" "$text"
 }
 
+# Wrap plain UTF-8 text to at most MAX_W display columns (ASCII/Latin-2B=1, CJK=2)
+wrap_text_cols() {
+    local max_w="${1:-48}" text="$2"
+    LC_ALL=C awk -v MAX_W="$max_w" '
+    BEGIN {
+        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+    }
+    {
+        s = $0
+        slen = length(s)
+        n = 0
+        idx = 1
+        while (idx <= slen) {
+            b1 = ord[substr(s, idx, 1)]
+            if (b1 < 128) { blen = 1; cw = 1 }
+            else if (b1 >= 192 && b1 < 224) { blen = 2; cw = 1 }
+            else if (b1 >= 224 && b1 < 240) {
+                blen = 3
+                b2 = ord[substr(s, idx + 1, 1)]
+                cw = (b1 == 226 && b2 == 128 ? 1 : 2)
+            } else { blen = 4; cw = 2 }
+            n++
+            ch[n] = substr(s, idx, blen)
+            w[n] = cw
+            idx += blen
+        }
+        if (n == 0) { print ""; next }
+
+        pos = 1
+        while (pos <= n) {
+            cur_w = 0
+            end_i = pos - 1
+            last_sp = 0
+            last_brk = 0
+            for (k = pos; k <= n; k++) {
+                if (cur_w + w[k] > MAX_W) break
+                cur_w += w[k]
+                end_i = k
+                if (ch[k] == " ") last_sp = k
+                else if (ch[k] == "," || ch[k] == "/" || ch[k] == "，" || ch[k] == "、") last_brk = k
+            }
+            if (end_i < pos) end_i = pos
+            if (end_i < n) {
+                if (last_sp > pos) {
+                    cut = last_sp - 1
+                    next_pos = last_sp + 1
+                } else if (last_brk >= pos && (last_brk - pos) >= 6) {
+                    cut = last_brk
+                    next_pos = last_brk + 1
+                } else {
+                    cut = end_i
+                    next_pos = end_i + 1
+                }
+            } else {
+                cut = end_i
+                next_pos = n + 1
+            }
+            out = ""
+            for (k = pos; k <= cut; k++) out = out ch[k]
+            sub(/[[:space:]]+$/, "", out)
+            print out
+            pos = next_pos
+            while (pos <= n && ch[pos] == " ") pos++
+        }
+    }' <<<"$text"
+}
+
+# Print a Section 1 field (24-col label + 48-col wrapped value)
+print_s1_wrapped() {
+    local label="$1" text="$2" color="$3" cont_ind="${4:-}" hl_arrow="${5:-0}"
+    [[ -z "$text" ]] && return 0
+    local max_w=48
+    local lead_ind=""
+    if [[ "$text" =~ ^([[:space:]]+)(.*)$ ]]; then
+        lead_ind="${BASH_REMATCH[1]}"
+        text="${BASH_REMATCH[2]}"
+        [[ -z "$cont_ind" ]] && cont_ind="$lead_ind"
+    fi
+    local lead_w=${#lead_ind}
+    local eff_w=$((max_w - lead_w))
+    ((eff_w < 16)) && eff_w=16
+    local arrow_ansi="${Font_Yellow}${Font_B}->${Font_Suffix}${color}"
+    local first=1 line out_line
+    while IFS= read -r line; do
+        if [[ $first -eq 1 ]]; then
+            if [[ -n "$label" ]]; then
+                printf "${Font_Cyan}%s${Font_Suffix}" "$label"
+            else
+                printf "%24s" ""
+            fi
+            out_line="${lead_ind}${line}"
+            first=0
+        else
+            printf "%24s" ""
+            out_line="${cont_ind}${line}"
+        fi
+        if [[ "$hl_arrow" == "1" && "$out_line" == *"->"* ]]; then
+            local rest="$out_line" seg
+            printf "%b" "$color"
+            while [[ "$rest" == *"->"* ]]; do
+                seg="${rest%%->*}"
+                printf "%s%b" "$seg" "$arrow_ansi"
+                rest="${rest#*->}"
+            done
+            printf "%s%b\n" "$rest" "$Font_Suffix"
+        else
+            printf "%b%s%b\n" "$color" "$out_line" "$Font_Suffix"
+        fi
+    done < <(wrap_text_cols "$eff_w" "$text")
+}
+
 # Convert decimal lat/lon to DMS using awk (no bc needed)
 generate_dms() {
     local lat="$1" lon="$2"
@@ -623,34 +734,56 @@ iso2_to_display_name() {
         case "$cc" in
             US) echo "United States" ;; GB) echo "United Kingdom" ;; JP) echo "Japan" ;;
             CN) echo "China" ;; HK) echo "Hong Kong" ;; MO) echo "Macau" ;; TW) echo "Taiwan" ;;
-            SG) echo "Singapore" ;; KR) echo "South Korea" ;; DE) echo "Germany" ;;
-            FR) echo "France" ;; NL) echo "Netherlands" ;; CA) echo "Canada" ;;
+            SG) echo "Singapore" ;; KR) echo "South Korea" ;; KP) echo "North Korea" ;;
+            DE) echo "Germany" ;; FR) echo "France" ;; NL) echo "Netherlands" ;; CA) echo "Canada" ;;
             AU) echo "Australia" ;; NZ) echo "New Zealand" ;; IN) echo "India" ;;
-            RU) echo "Russia" ;; IT) echo "Italy" ;; ES) echo "Spain" ;; CH) echo "Switzerland" ;;
-            AT) echo "Austria" ;; SE) echo "Sweden" ;; NO) echo "Norway" ;; FI) echo "Finland" ;;
-            DK) echo "Denmark" ;; IE) echo "Ireland" ;; BE) echo "Belgium" ;; PL) echo "Poland" ;;
-            TR) echo "Turkey" ;; AE) echo "UAE" ;; TH) echo "Thailand" ;; VN) echo "Vietnam" ;;
-            MY) echo "Malaysia" ;; ID) echo "Indonesia" ;; PH) echo "Philippines" ;;
-            BR) echo "Brazil" ;; AR) echo "Argentina" ;; MX) echo "Mexico" ;; ZA) echo "South Africa" ;;
-            UA) echo "Ukraine" ;; RO) echo "Romania" ;; CZ) echo "Czechia" ;; PT) echo "Portugal" ;;
-            LU) echo "Luxembourg" ;; EU) echo "European Union" ;;
+            RU) echo "Russia" ;; BY) echo "Belarus" ;; UA) echo "Ukraine" ;;
+            IT) echo "Italy" ;; ES) echo "Spain" ;; CH) echo "Switzerland" ;; AT) echo "Austria" ;;
+            SE) echo "Sweden" ;; NO) echo "Norway" ;; FI) echo "Finland" ;; DK) echo "Denmark" ;;
+            IE) echo "Ireland" ;; BE) echo "Belgium" ;; PL) echo "Poland" ;; LU) echo "Luxembourg" ;;
+            PT) echo "Portugal" ;; CZ) echo "Czechia" ;; RO) echo "Romania" ;; HU) echo "Hungary" ;;
+            BG) echo "Bulgaria" ;; GR) echo "Greece" ;; SK) echo "Slovakia" ;; SI) echo "Slovenia" ;;
+            HR) echo "Croatia" ;; RS) echo "Serbia" ;; EE) echo "Estonia" ;; LV) echo "Latvia" ;;
+            LT) echo "Lithuania" ;; IS) echo "Iceland" ;; CY) echo "Cyprus" ;; MT) echo "Malta" ;;
+            MD) echo "Moldova" ;; GE) echo "Georgia" ;; AM) echo "Armenia" ;; AZ) echo "Azerbaijan" ;;
+            KZ) echo "Kazakhstan" ;; UZ) echo "Uzbekistan" ;; MN) echo "Mongolia" ;;
+            TR) echo "Turkey" ;; IL) echo "Israel" ;; AE) echo "UAE" ;; SA) echo "Saudi Arabia" ;;
+            IR) echo "Iran" ;; SY) echo "Syria" ;; CU) echo "Cuba" ;;
+            TH) echo "Thailand" ;; VN) echo "Vietnam" ;; MY) echo "Malaysia" ;; ID) echo "Indonesia" ;;
+            PH) echo "Philippines" ;; KH) echo "Cambodia" ;; MM) echo "Myanmar" ;; LA) echo "Laos" ;;
+            PK) echo "Pakistan" ;; BD) echo "Bangladesh" ;; LK) echo "Sri Lanka" ;; NP) echo "Nepal" ;;
+            BR) echo "Brazil" ;; AR) echo "Argentina" ;; MX) echo "Mexico" ;;
+            CO) echo "Colombia" ;; CL) echo "Chile" ;; PE) echo "Peru" ;;
+            ZA) echo "South Africa" ;; EG) echo "Egypt" ;; NG) echo "Nigeria" ;;
+            KE) echo "Kenya" ;; MA) echo "Morocco" ;; EU) echo "European Union" ;;
             *) echo "$cc" ;;
         esac
     else
         case "$cc" in
             US) echo "美国" ;; GB) echo "英国" ;; JP) echo "日本" ;;
             CN) echo "中国" ;; HK) echo "中国香港" ;; MO) echo "中国澳门" ;; TW) echo "中国台湾" ;;
-            SG) echo "新加坡" ;; KR) echo "韩国" ;; DE) echo "德国" ;;
-            FR) echo "法国" ;; NL) echo "荷兰" ;; CA) echo "加拿大" ;;
+            SG) echo "新加坡" ;; KR) echo "韩国" ;; KP) echo "朝鲜" ;;
+            DE) echo "德国" ;; FR) echo "法国" ;; NL) echo "荷兰" ;; CA) echo "加拿大" ;;
             AU) echo "澳大利亚" ;; NZ) echo "新西兰" ;; IN) echo "印度" ;;
-            RU) echo "俄罗斯" ;; IT) echo "意大利" ;; ES) echo "西班牙" ;; CH) echo "瑞士" ;;
-            AT) echo "奥地利" ;; SE) echo "瑞典" ;; NO) echo "挪威" ;; FI) echo "芬兰" ;;
-            DK) echo "丹麦" ;; IE) echo "爱尔兰" ;; BE) echo "比利时" ;; PL) echo "波兰" ;;
-            TR) echo "土耳其" ;; AE) echo "阿联酋" ;; TH) echo "泰国" ;; VN) echo "越南" ;;
-            MY) echo "马来西亚" ;; ID) echo "印度尼西亚" ;; PH) echo "菲律宾" ;;
-            BR) echo "巴西" ;; AR) echo "阿根廷" ;; MX) echo "墨西哥" ;; ZA) echo "南非" ;;
-            UA) echo "乌克兰" ;; RO) echo "罗马尼亚" ;; CZ) echo "捷克" ;; PT) echo "葡萄牙" ;;
-            LU) echo "卢森堡" ;; EU) echo "欧盟" ;;
+            RU) echo "俄罗斯" ;; BY) echo "白俄罗斯" ;; UA) echo "乌克兰" ;;
+            IT) echo "意大利" ;; ES) echo "西班牙" ;; CH) echo "瑞士" ;; AT) echo "奥地利" ;;
+            SE) echo "瑞典" ;; NO) echo "挪威" ;; FI) echo "芬兰" ;; DK) echo "丹麦" ;;
+            IE) echo "爱尔兰" ;; BE) echo "比利时" ;; PL) echo "波兰" ;; LU) echo "卢森堡" ;;
+            PT) echo "葡萄牙" ;; CZ) echo "捷克" ;; RO) echo "罗马尼亚" ;; HU) echo "匈牙利" ;;
+            BG) echo "保加利亚" ;; GR) echo "希腊" ;; SK) echo "斯洛伐克" ;; SI) echo "斯洛文尼亚" ;;
+            HR) echo "克罗地亚" ;; RS) echo "塞尔维亚" ;; EE) echo "爱沙尼亚" ;; LV) echo "拉脱维亚" ;;
+            LT) echo "立陶宛" ;; IS) echo "冰岛" ;; CY) echo "塞浦路斯" ;; MT) echo "马耳他" ;;
+            MD) echo "摩尔多瓦" ;; GE) echo "格鲁吉亚" ;; AM) echo "亚美尼亚" ;; AZ) echo "阿塞拜疆" ;;
+            KZ) echo "哈萨克斯坦" ;; UZ) echo "乌兹别克斯坦" ;; MN) echo "蒙古" ;;
+            TR) echo "土耳其" ;; IL) echo "以色列" ;; AE) echo "阿联酋" ;; SA) echo "沙特阿拉伯" ;;
+            IR) echo "伊朗" ;; SY) echo "叙利亚" ;; CU) echo "古巴" ;;
+            TH) echo "泰国" ;; VN) echo "越南" ;; MY) echo "马来西亚" ;; ID) echo "印度尼西亚" ;;
+            PH) echo "菲律宾" ;; KH) echo "柬埔寨" ;; MM) echo "缅甸" ;; LA) echo "老挝" ;;
+            PK) echo "巴基斯坦" ;; BD) echo "孟加拉国" ;; LK) echo "斯里兰卡" ;; NP) echo "尼泊尔" ;;
+            BR) echo "巴西" ;; AR) echo "阿根廷" ;; MX) echo "墨西哥" ;;
+            CO) echo "哥伦比亚" ;; CL) echo "智利" ;; PE) echo "秘鲁" ;;
+            ZA) echo "南非" ;; EG) echo "埃及" ;; NG) echo "尼日利亚" ;;
+            KE) echo "肯尼亚" ;; MA) echo "摩洛哥" ;; EU) echo "欧盟" ;;
             *) echo "$cc" ;;
         esac
     fi
@@ -690,6 +823,27 @@ resolve_aaaa() {
     printf '%s' "$ip"
 }
 
+# Clean curl wrapper: always disables ~/.curlrc via -q; bypasses env proxies when -i is set without -x
+curl_q() {
+    if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
+        curl -q --noproxy '*' "$@"
+    else
+        curl -q "$@"
+    fi
+}
+
+# Auxiliary metadata curl helper: prefers -i interface (without env proxy) before falling back to default route
+curl_aux() {
+    local out=""
+    if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
+        out=$(curl -q --noproxy '*' --interface "$USE_NIC" "$@" 2>/dev/null || true)
+    fi
+    if [[ -z "$out" ]]; then
+        out=$(curl -q "$@" 2>/dev/null || true)
+    fi
+    printf '%s' "$out"
+}
+
 # Stack-aware curl helper: curl_s <4|6> <url> [extra curl args...]
 # Supports true IPv4 and IPv6 testing both directly AND through dual-stack SOCKS5 proxies.
 curl_s() {
@@ -702,7 +856,7 @@ curl_s() {
 
     if [[ -z "$RAW_PROXY" ]]; then
         args+=("-$stack")
-        curl "${args[@]}" "$@" "$url"
+        curl_q "${args[@]}" "$@" "$url"
         return $?
     fi
 
@@ -710,7 +864,7 @@ curl_s() {
         if [[ "$stack" == "4" ]]; then
             # Force local A resolution if proxy host itself is IPv4/hostname
             args+=(-4 -x "$PROXY_LOCAL")
-            curl "${args[@]}" "$@" "$url"
+            curl_q "${args[@]}" "$@" "$url"
             return $?
         else
             # stack == 6 over SOCKS5: extract host & port, resolve AAAA locally, pass --resolve
@@ -733,7 +887,7 @@ curl_s() {
             if [[ "$host" == *:* ]]; then
                 # Already an IPv6 literal
                 args+=(-x "$PROXY_REMOTE")
-                curl "${args[@]}" "$@" "$url"
+                curl_q "${args[@]}" "$@" "$url"
                 return $?
             fi
 
@@ -743,13 +897,13 @@ curl_s() {
                 return 6
             fi
             args+=(-x "$PROXY_LOCAL" --resolve "${host}:${port}:[${aaaa}]")
-            curl "${args[@]}" "$@" "$url"
+            curl_q "${args[@]}" "$@" "$url"
             return $?
         fi
     else
         # HTTP/HTTPS proxy: egress family controlled by proxy
         args+=(-x "$PROXY_REMOTE")
-        curl "${args[@]}" "$@" "$url"
+        curl_q "${args[@]}" "$@" "$url"
         return $?
     fi
 }
@@ -788,11 +942,11 @@ detect_egress_ips() {
         local resp cand
         for api in "${v4_apis[@]}"; do
             if [[ -n "$RAW_PROXY" && $PROXY_IS_SOCKS -eq 1 ]]; then
-                resp=$(curl -4 -x "$PROXY_LOCAL" -fsS --max-time 4 "$api" 2>/dev/null || true)
+                resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -4 -x "$PROXY_LOCAL" -fsS --max-time 4 "$api" 2>/dev/null || true)
             elif [[ -n "$RAW_PROXY" ]]; then
-                resp=$(curl -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
+                resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
             else
-                resp=$(curl ${USE_NIC:+--interface "$USE_NIC"} -4 -fsS --max-time 3 "$api" 2>/dev/null || true)
+                resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -4 -fsS --max-time 3 "$api" 2>/dev/null || true)
             fi
             if [[ "$resp" == *"{"* ]]; then
                 cand=$(printf '%s' "$resp" | jq -r '.ip // empty' 2>/dev/null || true)
@@ -817,9 +971,9 @@ detect_egress_ips() {
         local resp cand
         for api in "${v6_apis[@]}"; do
             if [[ -n "$RAW_PROXY" ]]; then
-                resp=$(curl -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
+                resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
             else
-                resp=$(curl ${USE_NIC:+--interface "$USE_NIC"} -6 -fsS --max-time 3 "$api" 2>/dev/null || true)
+                resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -6 -fsS --max-time 3 "$api" 2>/dev/null || true)
             fi
             cand=$(printf '%s' "$resp" | tr -d '[:space:]')
             if is_valid_ipv6 "$cand"; then
@@ -1028,7 +1182,7 @@ probe_db_ipforai() {
     local resp
     resp=$(curl_s "$stack" "https://ipforai.cc/api/ip-profile?ip=${ip}" -fsS --max-time 10 2>/dev/null || true)
     if [[ -z "$resp" || "$resp" != *"{"* ]]; then
-        resp=$(curl -fsS --max-time 10 "https://ipforai.cc/api/ip-profile?ip=${ip}" 2>/dev/null || true)
+        resp=$(curl_aux -fsS --max-time 10 "https://ipforai.cc/api/ip-profile?ip=${ip}")
     fi
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
@@ -1090,12 +1244,12 @@ probe_authoritative_rir() {
     rir_fetch() {
         local url="$1" tm="${2:-10}" res=""
         if [[ -n "${RAW_PROXY:-}" && -n "${PROXY_REMOTE:-}" ]]; then
-            res=$(curl -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         elif [[ -n "${USE_NIC:-}" ]]; then
-            res=$(curl --interface "$USE_NIC" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q --noproxy '*' --interface "$USE_NIC" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         fi
         if [[ -z "$res" || "$res" != *"{"* ]]; then
-            res=$(curl -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         fi
         [[ -n "$res" && "$res" == *"{"* ]] && printf '%s' "$res" || true
     }
@@ -1531,7 +1685,7 @@ probe_authoritative_rir() {
 probe_db_iplark_ptr() {
     local ip="$1" out="$2"
     local resp ptr
-    resp=$(curl -fsS --max-time 5 "https://iplark.com/ipapi/public/ptr?ip=${ip}" 2>/dev/null || true)
+    resp=$(curl_aux -fsS --max-time 5 "https://iplark.com/ipapi/public/ptr?ip=${ip}")
     if [[ -n "$resp" ]] && jq -e . >/dev/null 2>&1 <<<"$resp"; then
         ptr=$(jq -r '.rdns // empty' <<<"$resp")
         [[ -n "$ptr" && "$ptr" != "null" && "$ptr" != "$ip" ]] && echo "ptr=$ptr" >"$out"
@@ -1542,7 +1696,7 @@ probe_db_ipregistry() {
     local stack="$1" ip="$2" out="$3"
     local key="sb69ksjcajfs4c"
     local html
-    html=$(curl -fsSL --max-time 5 -A "$UA_CHROME" "https://ipregistry.co" 2>/dev/null || true)
+    html=$(curl_aux -fsSL --max-time 5 -A "$UA_CHROME" "https://ipregistry.co")
     if [[ "$html" =~ apiKey=\"([a-zA-Z0-9]+)\" ]]; then
         key="${BASH_REMATCH[1]}"
     fi
@@ -1551,9 +1705,9 @@ probe_db_ipregistry() {
         -fsS --compressed --max-time 8 -A "$UA_CHROME" \
         -H "Origin: https://ipregistry.co" -H "Referer: https://ipregistry.co/" 2>/dev/null || true)
     if [[ -z "$resp" ]]; then
-        resp=$(curl -fsS --compressed --max-time 8 -A "$UA_CHROME" \
+        resp=$(curl_aux -fsS --compressed --max-time 8 -A "$UA_CHROME" \
             -H "Origin: https://ipregistry.co" -H "Referer: https://ipregistry.co/" \
-            "https://api.ipregistry.co/${ip}?hostname=true&key=${key}" 2>/dev/null || true)
+            "https://api.ipregistry.co/${ip}?hostname=true&key=${key}")
     fi
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
@@ -1575,7 +1729,7 @@ probe_db_ipregistry() {
 probe_db_scamalytics() {
     local stack="$1" ip="$2" out="$3"
     local html
-    html=$(curl -fsSL --max-time 8 -A "$UA_CHROME" "https://scamalytics.com/ip/${ip}" 2>/dev/null || true)
+    html=$(curl_aux -fsSL --max-time 8 -A "$UA_CHROME" "https://scamalytics.com/ip/${ip}")
     if [[ -z "$html" ]]; then
         html=$(curl_s "$stack" "https://scamalytics.com/ip/${ip}" -fsSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
     fi
@@ -1645,8 +1799,8 @@ probe_db_ipinfo() {
     resp=$(curl_s "$stack" "https://ipinfo.io/widget/demo/${ip}" -fsS --max-time 6 \
         -A "$UA_CHROME" -H "Referer: https://ipinfo.io/" 2>/dev/null || true)
     if [[ -z "$resp" ]] || ! jq -e '.data.ip' >/dev/null 2>&1 <<<"$resp"; then
-        resp=$(curl -fsS --max-time 6 -A "$UA_CHROME" -H "Referer: https://ipinfo.io/" \
-            "https://ipinfo.io/widget/demo/${ip}" 2>/dev/null || true)
+        resp=$(curl_aux -fsS --max-time 6 -A "$UA_CHROME" -H "Referer: https://ipinfo.io/" \
+            "https://ipinfo.io/widget/demo/${ip}")
     fi
     if [[ -z "$resp" ]] || ! jq -e '.data.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
@@ -1675,10 +1829,10 @@ probe_db_ipinfo() {
 probe_db_ipwhois() {
     local stack="$1" ip="$2" out="$3"
     local raw decoded
-    raw=$(curl -fsSL --max-time 8 -A "$UA_CHROME" \
+    raw=$(curl_aux -fsSL --max-time 8 -A "$UA_CHROME" \
         -H "Referer: https://ipwhois.io/" \
         -H "Sec-Fetch-Dest: empty" -H "Sec-Fetch-Mode: cors" -H "Sec-Fetch-Site: same-origin" \
-        "https://ipwhois.io/documentation?do=live_demo&ip=${ip}&lang=en" 2>/dev/null || true)
+        "https://ipwhois.io/documentation?do=live_demo&ip=${ip}&lang=en")
     [[ -z "$raw" ]] && return 0
     decoded=$(jq -r '.html // empty' <<<"$raw" 2>/dev/null | base64 -d 2>/dev/null | \
         sed -E 's/<\/?span[^>]*>//g; s/<[^>]+>[^<]*<\/[^>]+>//g; s/^([[:space:]]*)([a-z_]+)[[:space:]]*\{/\1"\2": {/g' || true)
@@ -1698,7 +1852,7 @@ probe_db_ipwhois() {
 probe_db_ipquery() {
     local ip="$1" out="$2"
     local resp
-    resp=$(curl -fsS --max-time 8 "https://api.ipquery.io/${ip}" 2>/dev/null || true)
+    resp=$(curl_aux -fsS --max-time 8 "https://api.ipquery.io/${ip}")
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
     fi
@@ -1718,7 +1872,7 @@ probe_db_ipquery() {
 probe_db_ipapi_com() {
     local ip="$1" out="$2"
     local resp
-    resp=$(curl -fsS --max-time 6 "http://ip-api.com/json/${ip}?fields=66846719" 2>/dev/null || true)
+    resp=$(curl_aux -fsS --max-time 6 "http://ip-api.com/json/${ip}?fields=66846719")
     if [[ -z "$resp" ]] || ! jq -e '.status == "success"' >/dev/null 2>&1 <<<"$resp"; then
         return 0
     fi
@@ -2166,23 +2320,34 @@ probe_ai_meta() {
     local stack="$1" out="$2"
     local mth
     mth=$(check_dns_unlock_method "www.meta.ai")
-    local body
-    body=$(curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "$UA_CHROME" \
+    local resp code body
+    resp=$(curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "$UA_CHROME" \
         -H "Accept-Language: en-US,en;q=0.9" \
         -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
+        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
+        -w "\n%{http_code}" 2>/dev/null || true)
+    code=$(printf '%s' "$resp" | tail -n 1 | tr -d '\r')
+    body=$(printf '%s' "$resp" | sed '$d')
+    if [[ -z "$code" || "$code" == "000" ]]; then
         write_media_res "$out" "bad" "" ""
         return
     fi
-    if [[ "$body" == *"AbraGeoBlockedErrorRoot"* ]]; then
+    if [[ "$body" == *"AbraGeoBlockedErrorRoot"* || "${body,,}" == *"not yet available in your country"* ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"KadabraRootContainer"* || "$body" == *"Meta AI"* ]]; then
+    elif [[ "$body" == *"executeChallenge"* || "$body" == *"__rd_verify_"* ]]; then
+        write_media_res "$out" "captcha" "" ""
+    elif [[ "$code" == "403" || "$code" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$code" == "200" ]]; then
         local reg
         reg=$(printf '%s' "$body" | grep -oE '"locale":"[a-z]{2}_[A-Z]{2}"' | head -n 1 | cut -d'_' -f2 | tr -d '"')
-        write_media_res "$out" "yes" "$reg" "$mth"
+        if [[ "$body" == *"KadabraRootContainer"* || -n "$reg" ]]; then
+            write_media_res "$out" "yes" "$reg" "$mth"
+        else
+            write_media_res "$out" "no" "" ""
+        fi
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
@@ -3616,7 +3781,7 @@ MAIL_PROVIDERS=(
 smtp_handshake() {
     local stack="$1" proto="$2" host="$3" port="$4" ehlo="$5"
     local out_txt
-    out_txt=$(curl_s "$stack" "${proto}://${host}:${port}" -v --connect-timeout 4 --max-time 6 -X "EHLO ${ehlo}" 2>&1 || true)
+    out_txt=$(curl_s "$stack" "${proto}://${host}:${port}/${ehlo}" -v --connect-timeout 4 --max-time 6 -X "NOOP" 2>&1 || true)
 
     # Pure Bash /dev/tcp fallback if local curl lacks smtp protocol support (direct mode only)
     if [[ "$out_txt" == *"Protocol"*"not supported"* && -z "$RAW_PROXY" && "$proto" == "smtp" ]]; then
@@ -3735,10 +3900,10 @@ probe_mail_and_dnsbl() {
         # 3a. MXToolbox Cloud Blacklist API (~60 mail RBLs)
         (
             local mxt_tok mxt_html ok_cnt list_cnt list_names
-            mxt_tok=$(curl -4 -fsS --max-time 4 "https://mxtoolbox.com/api/v1/user" -A "$UA_CHROME" 2>/dev/null | jq -r '.TempAuthKey // empty' 2>/dev/null || true)
+            mxt_tok=$(curl_aux -4 -fsS --max-time 4 "https://mxtoolbox.com/api/v1/user" -A "$UA_CHROME" | jq -r '.TempAuthKey // empty' 2>/dev/null || true)
             if [[ -n "$mxt_tok" ]]; then
-                mxt_html=$(curl -4 -fsS --max-time 7 "https://mxtoolbox.com/api/v1/Lookup?command=blacklist&argument=${ip}&resultIndex=1&disableRhsbl=true&format=2" \
-                    -H "TempAuthorization: $mxt_tok" -A "$UA_CHROME" 2>/dev/null | jq -r '.HTML_Value // empty' 2>/dev/null || true)
+                mxt_html=$(curl_aux -4 -fsS --max-time 7 "https://mxtoolbox.com/api/v1/Lookup?command=blacklist&argument=${ip}&resultIndex=1&disableRhsbl=true&format=2" \
+                    -H "TempAuthorization: $mxt_tok" -A "$UA_CHROME" | jq -r '.HTML_Value // empty' 2>/dev/null || true)
                 if [[ -n "$mxt_html" ]]; then
                     ok_cnt=$(printf '%s' "$mxt_html" | grep -oE 'alt=.Status Ok.' | wc -l | tr -d ' ')
                     list_cnt=$(printf '%s' "$mxt_html" | grep -o '&nbsp;LISTED</td>' | wc -l | tr -d ' ')
@@ -3754,7 +3919,7 @@ probe_mail_and_dnsbl() {
         # 3b. Blocklist.de Abuse/Mail Server Attack API
         (
             local blde att rep
-            blde=$(curl -4 -fsS --max-time 5 "https://api.blocklist.de/api.php?ip=${ip}" 2>/dev/null || true)
+            blde=$(curl_aux -4 -fsS --max-time 5 "https://api.blocklist.de/api.php?ip=${ip}")
             if [[ "$blde" == *"attacks:"* ]]; then
                 att=$(printf '%s' "$blde" | grep -oE 'attacks:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1)
                 rep=$(printf '%s' "$blde" | grep -oE 'reports:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1)
@@ -3765,7 +3930,7 @@ probe_mail_and_dnsbl() {
         # 3c. StopForumSpam API
         (
             local sfs app freq
-            sfs=$(curl -4 -fsS --max-time 5 "https://api.stopforumspam.org/api?ip=${ip}&json" 2>/dev/null || true)
+            sfs=$(curl_aux -4 -fsS --max-time 5 "https://api.stopforumspam.org/api?ip=${ip}&json")
             if [[ -n "$sfs" && "$sfs" == *'"success":1'* ]]; then
                 app=$(jq -r '.ip.appears // 0' <<<"$sfs" 2>/dev/null || echo "0")
                 freq=$(jq -r '.ip.frequency // 0' <<<"$sfs" 2>/dev/null || echo "0")
@@ -3936,6 +4101,33 @@ render_report_svg() {
         gsub(/"/, "\\&quot;", r)
         return r
     }
+    function line_cols(s,   slen, idx, col, b1, b2, j, ch, blen, cw) {
+        slen = length(s)
+        idx = 1; col = 0
+        while (idx <= slen) {
+            b1 = ord[substr(s, idx, 1)]
+            if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
+                j = idx + 2
+                while (j <= slen) {
+                    ch = substr(s, j, 1)
+                    if ((ch >= "0" && ch <= "9") || ch == ";") j++
+                    else break
+                }
+                idx = j + 1
+                continue
+            }
+            if (b1 < 128) { blen = 1; cw = 1 }
+            else if (b1 >= 192 && b1 < 224) { blen = 2; cw = 1 }
+            else if (b1 >= 224 && b1 < 240) {
+                blen = 3
+                b2 = ord[substr(s, idx + 1, 1)]
+                cw = (b1 == 226 && b2 == 128 ? 1 : 2)
+            } else { blen = 4; cw = 2 }
+            col += cw
+            idx += blen
+        }
+        return col
+    }
     {
         line = $0
         gsub(/\r$/, "", line)
@@ -3945,7 +4137,12 @@ render_report_svg() {
         while (n_lines > 0 && lines[n_lines] ~ /^[[:space:]]*$/) {
             n_lines--
         }
-        card_w = int(PAD_X * 2 + MAX_COLS * CELL_W + 0.5)
+        eff_cols = MAX_COLS
+        for (ln = 1; ln <= n_lines; ln++) {
+            lc = line_cols(lines[ln])
+            if (lc > eff_cols) eff_cols = lc
+        }
+        card_w = int(PAD_X * 2 + eff_cols * CELL_W + 0.5)
         card_h = PAD_TOP + n_lines * ROW_H + PAD_BOT
         svg_w = card_w + OUTER_M * 2
         svg_h = card_h + OUTER_M * 2
@@ -4222,18 +4419,19 @@ upload_report_image() {
     local pomf_api="https://pomf2.lain.la/upload.php"
     local -a net_args=()
     if [[ -n "$RAW_PROXY" ]]; then
-        net_args=(-x "$PROXY_REMOTE")
+        [[ -n "$USE_NIC" ]] && net_args+=(--interface "$USE_NIC")
+        net_args+=(-x "$PROXY_REMOTE")
     elif [[ -n "$USE_NIC" ]]; then
-        net_args=(--interface "$USE_NIC")
+        net_args=(--noproxy '*' --interface "$USE_NIC")
     fi
 
     _img_curl() {
         local out=""
         if ((${#net_args[@]} > 0)); then
-            out=$(curl "${net_args[@]}" "$@" 2>/dev/null || true)
+            out=$(curl -q "${net_args[@]}" "$@" 2>/dev/null || true)
         fi
         if [[ -z "$out" ]]; then
-            out=$(curl "$@" 2>/dev/null || true)
+            out=$(curl -q "$@" 2>/dev/null || true)
         fi
         printf '%s' "$out"
     }
@@ -4254,10 +4452,10 @@ upload_report_image() {
         enc_url=$(jq -rn --arg u "$pv_url" '$u|@uri' 2>/dev/null || true)
         wsrv_url="https://wsrv.nl/?url=${enc_url}&output=png"
         if ((${#net_args[@]} > 0)); then
-            curl "${net_args[@]}" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
+            curl -q "${net_args[@]}" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
         fi
         if [[ ! -s "$png_path" ]]; then
-            curl -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
+            curl -q -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
         fi
         if [[ -s "$png_path" ]]; then
             png_hdr=$(od -An -N4 -tx1 "$png_path" 2>/dev/null | tr -d ' \n' || true)
@@ -4296,7 +4494,7 @@ upload_report_image() {
     # 4. Delete transient SVG once PNG is hosted; otherwise fall back to transient SVG link
     if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
         if [[ -n "$pv_id" && -n "$pv_del" ]]; then
-            curl -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
+            curl -q -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
                 "${pv_api}/${pv_id}" >/dev/null 2>&1 || true
         fi
     elif [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then
@@ -4861,67 +5059,63 @@ inspect_ip() {
         printf "%b\n" "${L[s1_title]}"
         if [[ -n "$asn" ]]; then
             printf "${Font_Cyan}%s${Font_Green}AS%s${Font_Suffix}\n" "${L[s1_asn]}" "$asn"
-            [[ -n "$org" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_org]}" "$org"
+            [[ -n "$org" ]] && print_s1_wrapped "${L[s1_org]}" "$org" "$Font_Green"
         else
             printf "${Font_Cyan}%s${Font_Yellow}%s${Font_Suffix}\n" "${L[s1_asn]}" "${L[s1_noasn]}"
         fi
         if [[ -n "$l2_base" || -n "$lease_tag_txt" ]]; then
             local l2_org_full="${l2_org}${l2_meta:+ ($l2_meta)}"
-            local l2_w badge_w=0
+            local l2_w badge_w=0 pfx_w=0
             l2_w=$(display_width "$l2_base")
+            [[ -n "$l2_pfx" ]] && pfx_w=$(display_width "$l2_pfx")
             [[ -n "$lease_tag_txt" ]] && badge_w=$(display_width " ${lease_tag_txt} ")
             if [[ -n "$l2_base" && -n "$lease_tag_txt" ]]; then
                 if ((l2_w + 1 + badge_w <= 48)); then
                     printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix} ${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" \
                         "${L[s1_l2]}" "$l2_base" "$lease_tag_txt"
-                elif [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > 48)); then
+                elif [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > 48 && pfx_w + 1 + badge_w <= 48)); then
                     printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix} ${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" \
                         "${L[s1_l2]}" "$l2_pfx" "$lease_tag_txt"
-                    printf "%24s${Font_Green}%s${Font_Suffix}\n" "" "$l2_org_full"
+                    print_s1_wrapped "" "$l2_org_full" "$Font_Green"
                 else
-                    printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_l2]}" "$l2_base"
+                    print_s1_wrapped "${L[s1_l2]}" "$l2_base" "$Font_Green"
                     printf "%24s${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" "" "$lease_tag_txt"
                 fi
             elif [[ -n "$l2_base" ]]; then
                 if [[ -n "$l2_pfx" && -n "$l2_org_full" ]] && ((l2_w > 48)); then
-                    printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_l2]}" "$l2_pfx"
-                    printf "%24s${Font_Green}%s${Font_Suffix}\n" "" "$l2_org_full"
+                    print_s1_wrapped "${L[s1_l2]}" "$l2_pfx" "$Font_Green"
+                    print_s1_wrapped "" "$l2_org_full" "$Font_Green"
                 else
-                    printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_l2]}" "$l2_base"
+                    print_s1_wrapped "${L[s1_l2]}" "$l2_base" "$Font_Green"
                 fi
             else
                 printf "${Font_Cyan}%s${Back_Yellow}${Font_White}${Font_B} %s ${Font_Suffix}\n" "${L[s1_l2]}" "$lease_tag_txt"
             fi
         fi
         if ((${#hist_lines[@]} > 0)); then
-            local arrow_ansi="${Font_Yellow}${Font_B}->${Font_Suffix}${Font_Green}"
-            local h_idx hl_raw hl_sub
+            local h_idx hl_raw h_lbl
             for ((h_idx = 0; h_idx < ${#hist_lines[@]}; h_idx++)); do
                 hl_raw="${hist_lines[h_idx]}"
-                if ((h_idx == 0)); then
-                    printf "${Font_Cyan}%s${Font_Suffix}" "${L[s1_hist]}"
-                else
-                    printf "%24s" ""
-                fi
+                h_lbl=""
+                ((h_idx == 0)) && h_lbl="${L[s1_hist]}"
                 if [[ "$hl_raw" == __SUB__:* ]]; then
-                    printf "${Font_Cyan}%s${Font_Suffix}\n" "${hl_raw#__SUB__:}"
+                    print_s1_wrapped "$h_lbl" "${hl_raw#__SUB__:}" "$Font_Cyan"
                 else
-                    hl_sub="${hl_raw//->/$arrow_ansi}"
-                    printf "${Font_Green}%b${Font_Suffix}\n" "$hl_sub"
+                    print_s1_wrapped "$h_lbl" "$hl_raw" "$Font_Green" "" 1
                 fi
             done
         fi
-        [[ -n "$dms" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_loc]}" "$dms"
-        [[ -n "$map_url" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_map]}" "$map_url"
-        [[ -n "$city_str" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_city]}" "$city_str"
-        [[ -n "$cc" ]] && printf "${Font_Cyan}%s${Font_Green}[%s]%s${Font_Suffix}\n" "${L[s1_country]}" "$cc" "$country_name"
-        [[ -n "$reg_disp" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_reg]}" "$reg_disp"
-        [[ -n "$tz" ]] && printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}\n" "${L[s1_tz]}" "$tz"
+        [[ -n "$dms" ]] && print_s1_wrapped "${L[s1_loc]}" "$dms" "$Font_Green"
+        [[ -n "$map_url" ]] && print_s1_wrapped "${L[s1_map]}" "$map_url" "$Font_Green"
+        [[ -n "$city_str" ]] && print_s1_wrapped "${L[s1_city]}" "$city_str" "$Font_Green"
+        [[ -n "$cc" ]] && print_s1_wrapped "${L[s1_country]}" "[${cc}]${country_name}" "$Font_Green"
+        [[ -n "$reg_disp" ]] && print_s1_wrapped "${L[s1_reg]}" "$reg_disp" "$Font_Green"
+        [[ -n "$tz" ]] && print_s1_wrapped "${L[s1_tz]}" "$tz" "$Font_Green"
         if [[ -n "$gem_loc" ]]; then
             if [[ "$gem_cc" == "CN" && "$cc" != "CN" ]]; then
-                printf "${Font_Cyan}%s${Font_Red}${Font_B}[%s] %s${Font_Suffix}\n" "${L[s1_ggeo]}" "$gem_cc" "$gem_loc"
+                print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}"
             else
-                printf "${Font_Cyan}%s${Font_Green}[%s] %s${Font_Suffix}\n" "${L[s1_ggeo]}" "${gem_cc:-?}" "$gem_loc"
+                print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc:-?}] ${gem_loc}" "$Font_Green"
             fi
         fi
 

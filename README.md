@@ -31,7 +31,7 @@ cd ip-quality && chmod +x ip.sh
 | --- | --- |
 | `-4` / `-6` | 仅测试 IPv4 / 仅测试 IPv6（默认双栈） |
 | `-f` | 展示完整 IP 地址（默认打码保护隐私） |
-| `-i <iface\|ip>` | 指定检测网卡或本机出口 IP |
+| `-i <iface\|ip>` | 指定检测网卡或本机出口 IP（自动忽略环境变量代理与 `.curlrc`） |
 | `-x <proxy_url>` | 指定 HTTP/HTTPS/SOCKS5 代理（如 `socks5://user:pass@host:port`） |
 | `-l <cn\|en>` | 报告语言（默认 `cn`，可选 `en`） |
 | `-E` | 英文报告快捷参数（等同 `-l en`） |

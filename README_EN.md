@@ -31,7 +31,7 @@ cd ip-quality && chmod +x ip.sh
 | --- | --- |
 | `-4` / `-6` | Test IPv4 only / IPv6 only (default: both) |
 | `-f` | Show full IP addresses (default: masked) |
-| `-i <iface\|ip>` | Bind to a specific network interface or source IP |
+| `-i <iface\|ip>` | Bind to a specific network interface or source IP (bypasses env proxies & `.curlrc`) |
 | `-x <proxy_url>` | Use an HTTP/HTTPS/SOCKS5 proxy (e.g. `socks5://user:pass@host:port`) |
 | `-l <cn\|en>` | Report language (`cn` default, or `en`) |
 | `-E` | Shortcut for English output (`-l en`) |
