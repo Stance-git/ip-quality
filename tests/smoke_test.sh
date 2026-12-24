@@ -66,6 +66,12 @@ source "$TMP_LIB"
 [[ "$(country_name_to_iso2 "Yangon, Myanmar (Burma)")" == "MM" ]] || { echo "FAIL: Myanmar (Burma)"; exit 1; }
 [[ "$(country_name_to_iso2 "Abidjan, Côte d’Ivoire")" == "CI" ]] || { echo "FAIL: Cote dIvoire"; exit 1; }
 
+[[ "$(resolve_is_native_ip "FR" "FR" "FR" "FR" "ALLOCATED PA" "false" "anycast_likely" "medium" "true")" == "1" ]]  || { echo "FAIL: OVH .eu PTR must stay native"; exit 1; }
+[[ "$(resolve_is_native_ip "FR" "FR" "FR" "FR" "ALLOCATED PA" "false" "anycast_likely" "medium" "false")" == "1" ]] || { echo "FAIL: medium heuristic must not override RIR+IPPure"; exit 1; }
+[[ "$(resolve_is_native_ip "US" "US" "US" "US" "ALLOCATED" "false" "anycast_likely" "high" "false")" == "0" ]]      || { echo "FAIL: high-confidence BGP Anycast must be broadcast"; exit 1; }
+[[ "$(resolve_is_native_ip "FR" "FR" "FR" "FR" "ASSIGNED ANYCAST" "false" "native_likely" "high" "false")" == "0" ]] || { echo "FAIL: RIR ANYCAST must be broadcast"; exit 1; }
+[[ "$(resolve_is_native_ip "HK" "US" "US" "US" "ALLOCATED PA" "false" "native_likely" "medium" "false")" == "0" ]]  || { echo "FAIL: cross-country BGP broadcast"; exit 1; }
+
 for lc in cn en; do
     LANG_CODE="$lc"
     init_lang
