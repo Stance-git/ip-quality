@@ -84,6 +84,19 @@ sample_anycast_cidrs="1.1.1.0/24
 [[ "$(resolve_is_native_ip "HK" "US" "US" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: cross-country BGP broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "JP" "HK" "SG" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: subnet country mismatch"; exit 1; }
 
+# Verify 7-DB Atomic City/Region/Postal/Coords/Timezone Consensus & RFC 8805 Geofeed / PTR tie-break
+kc_candidates="ipinfo|1.4|US|Missouri|Kansas City|64106|39.0997|-94.5786|America/Chicago||
+ipregistry|1.3|US|Missouri|Kansas City|64106|39.0997|-94.5786|America/Chicago||
+ippure|1.2|US|Missouri|Kansas City|64106|39.0997|-94.5786|America/Chicago||
+ipforai|1.0|US|Washington|Seattle|98101|47.6061|-122.333|America/Los_Angeles|华盛顿州|西雅图"
+[[ "$(resolve_consensus_geo_tuple "US" "" "" "cn" <<<"$kc_candidates")" == "密苏里州|堪萨斯城|64106|39.0997|-94.5786|America/Chicago" ]] || { echo "FAIL: Kansas City CN consensus"; exit 1; }
+[[ "$(resolve_consensus_geo_tuple "US" "" "" "en" <<<"$kc_candidates")" == "Missouri|Kansas City|64106|39.0997|-94.5786|America/Chicago" ]] || { echo "FAIL: Kansas City EN consensus"; exit 1; }
+
+sample_gf="# RFC 8805 Geofeed
+65.110.0.0/16,US,US-WA,Seattle,98101
+65.110.45.0/24,US,US-MO,Kansas City,64106"
+[[ "$(resolve_rfc8805_geofeed_entry "65.110.45.10" <<<"$sample_gf")" == "US|MO|Kansas City|64106" ]] || { echo "FAIL: RFC 8805 Geofeed LPM"; exit 1; }
+
 for lc in cn en; do
     LANG_CODE="$lc"
     init_lang

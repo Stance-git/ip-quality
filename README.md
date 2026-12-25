@@ -7,9 +7,9 @@
 ## 核心特性
 
 - **五大 RIR 权威数据 & BGP 历史**：直连 RIPE NCC、五大 RIR RDAP 与 ASN DNS 镜像，获取 ASN、组织、网段归属、网段租赁（`IPXO`、`LARUS`、`InterLIR` 等）、原生/广播判定及 BGP 路由历史。
-- **多源风险交叉校验**：聚合 IPPure、IPForAI（IP2Proxy PX12）、ipregistry、Scamalytics、IPWHOIS、IPinfo、IPQuery、ip-api、IPLark，交叉判定家宽/机房属性、0–100 风险评分及代理/VPN/Tor/滥用风险因子。
+- **多源风险与 7 库原子共识定位**：聚合 IPPure、IPForAI（IP2Proxy PX12）、ipregistry、Scamalytics、IPWHOIS、IPinfo、IPQuery、ip-api、IPLark，交叉判定家宽/机房属性、0–100 风险评分及代理/VPN/Tor/滥用风险因子；采用 **7 库原子地理元组聚类投票 + WHOIS `RFC 8805 Geofeed` 最长前缀匹配 + PTR 机场码破平局**，彻底消除租赁网段（如 IPXO）跨库错位缝合。
 - **Google & Meta 实时定位**：检测 Google 与 Meta 服务端识别的 IP 归属地，自动高亮送中、受限区误判与跨国定位偏移。
-- **跨国 / AI / 地区智能解锁**：检测 7 项跨国流媒体与社交、5 项主流 AI 服务，并按 IP 所属地区自动匹配当地流媒体测试（区分原生与 DNS 解锁）。
+- **跨国 / AI / 搜索风控准入 / 地区智能解锁**：检测 7 项跨国流媒体与社交、5 项主流 AI 服务、4 项被动式**搜索与站点风控准入**（Google Search、DuckDuckGo、Cloudflare WAF、Wikipedia 匿名编辑封禁 API，单次轻量只读请求、零验证码交互），并按 IP 所属地区自动匹配当地流媒体测试（区分原生与 DNS 解锁）。
 - **邮局直投与信誉核验**：实测 10 大主流邮局 25 端口 ESMTP 握手（支持 SOCKS5 代理），配合 FCrDNS 校验、Spamhaus 权威 NS、MXToolbox、Blocklist.de、StopForumSpam 及 36 家并发 DNSBL。
 - **无损出图 & 多格式导出**：内置零依赖暗色卡片渲染，默认经 [wsrv.nl](https://wsrv.nl/) 转为无损 PNG 并上传至无压缩永久图床（[Freeimage.host](https://freeimage.host/) 主用，[BeeIMG](https://beeimg.com/) 与 [pomf2.lain.la](https://pomf2.lain.la/) 容灾），支持 IP 打码、双栈 SOCKS5、JSON 输出（`-j`）及 `.txt`/`.ansi`/`.json`/`.svg` 本地导出。
 
@@ -84,6 +84,7 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 
 - **跨国流媒体与社交**：TikTok、Disney+、Netflix、YouTube Premium、Amazon Prime Video、Spotify、Reddit
 - **AI 服务**：ChatGPT、Claude、Gemini、Grok、Meta AI
+- **搜索与站点风控准入（被动单次探测）**：Google 搜索（`200` 直通 vs `429`/`/sorry/` 拦截）、DuckDuckGo（`200` 直通 vs `202`/`418` 异常验证）、Cloudflare WAF（高敏站点边缘 `cf-mitigated: challenge` 标记）、Wikipedia 编辑准入（MediaWiki 官方 `blocks|globalblocks` API 封禁核查）
 
 | 分区（`-R`） | 检测平台 |
 | --- | --- |
