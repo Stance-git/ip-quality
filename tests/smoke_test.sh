@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
+# ==============================================================================
+# Copyright (c) 2026 Stance-git (https://github.com/Stance-git/ip-quality)
+# SPDX-License-Identifier: LicenseRef-Stance-NCSA-NoClaude-1.0
+# License: NCSA-NC-1.0 (Share-Alike | Non-Commercial & Ad-Free | No Claude)
+# ------------------------------------------------------------------------------
 # Smoke & Static Verification Test for ip.sh
 # Note: Contains zero private proxy credentials; safe to commit and run in CI.
+# ==============================================================================
 
 set -euo pipefail
 
@@ -24,7 +30,17 @@ grep -q "IP QUALITY & STREAMING/AI UNLOCK CHECK SCRIPT" <<<"$help_out"
 grep -q "\-R <region>" <<<"$help_out"
 grep -q "\.svg" <<<"$help_out"
 
-echo "[4/6] Verifying absence of hardcoded credentials and personal paths..."
+echo "[4/6] Verifying copyright headers, forbidden domains, credentials and personal paths..."
+hdr_top=$(head -n 15 "$TARGET")
+if ! grep -qF "Copyright (c) 2026 Stance-git" <<<"$hdr_top" || \
+   ! grep -qF "SPDX-License-Identifier: LicenseRef-Stance-NCSA-NoClaude-1.0" <<<"$hdr_top"; then
+    echo "FAIL: Missing copyright or SPDX license header in $TARGET!" >&2
+    exit 1
+fi
+if grep -qF "check.place" "$TARGET"; then
+    echo "FAIL: Found forbidden third-party endpoint check.place in $TARGET!" >&2
+    exit 1
+fi
 if grep -v 'user:pass@host:port' "$TARGET" | grep -qE 'socks5h?://[^ "<>]+@'; then
     echo "FAIL: Found hardcoded proxy credentials in $TARGET!" >&2
     exit 1
