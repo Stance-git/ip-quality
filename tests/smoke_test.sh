@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Copyright (c) 2026 Stance-git (https://github.com/Stance-git/ip-quality)
-# SPDX-License-Identifier: LicenseRef-Stance-NCSA-NoClaude-1.0
-# License: NCSA-NC-1.0 (Share-Alike | Non-Commercial & Ad-Free | No Claude)
-# ------------------------------------------------------------------------------
+# Copyright (c) 2026 Stance-git
+# SPDX-License-Identifier: AGPL-3.0-only
 # Smoke & Static Verification Test for ip.sh
 # Note: Contains zero private proxy credentials; safe to commit and run in CI.
-# ==============================================================================
 
 set -euo pipefail
 
@@ -33,7 +29,7 @@ grep -q "\.svg" <<<"$help_out"
 echo "[4/6] Verifying copyright headers, forbidden domains, credentials and personal paths..."
 hdr_top=$(head -n 15 "$TARGET")
 if ! grep -qF "Copyright (c) 2026 Stance-git" <<<"$hdr_top" || \
-   ! grep -qF "SPDX-License-Identifier: LicenseRef-Stance-NCSA-NoClaude-1.0" <<<"$hdr_top"; then
+   ! grep -qF "SPDX-License-Identifier: AGPL-3.0-only" <<<"$hdr_top"; then
     echo "FAIL: Missing copyright or SPDX license header in $TARGET!" >&2
     exit 1
 fi

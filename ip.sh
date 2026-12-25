@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Copyright (c) 2026 Stance-git (https://github.com/Stance-git/ip-quality)
-# SPDX-License-Identifier: LicenseRef-Stance-NCSA-NoClaude-1.0
-# License: Stance Non-Commercial Share-Alike + No Claude License (NCSA-NC-1.0)
-# Notice: Derivative works MUST be open-sourced under NCSA-NC-1.0; commercial,
-#         sponsored, or ad-supported use and Anthropic/Claude use are prohibited.
-#         Keep this header intact in all copies and substantial portions.
-# ==============================================================================
+# Copyright (c) 2026 Stance-git
+# SPDX-License-Identifier: AGPL-3.0-only
 
 SCRIPT_VERSION="v2026.12.25"
 PROJECT_URL="https://github.com/Stance-git/ip-quality"
