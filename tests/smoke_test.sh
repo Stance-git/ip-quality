@@ -99,7 +99,7 @@ sample_anycast_cidrs="1.1.1.0/24
 [[ "$(resolve_is_native_ip "FR" "FR" "FR" "ASSIGNED ANYCAST" "0")" == "0" ]]         || { echo "FAIL: RIR ANYCAST must be broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "HK" "US" "US" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: cross-country BGP broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "JP" "HK" "SG" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: subnet country mismatch"; exit 1; }
-[[ "$(resolve_is_native_ip "GB" "US" "GB" "ASSIGNED PA DF-GB-158" "0")" == "1" ]]    || { echo "FAIL: US LIR assigning GB RIPE subnet in GB must be native"; exit 1; }
+[[ "$(resolve_is_native_ip "GB" "US" "GB" "ASSIGNED PA EXAMPLE-GB-SUB" "0")" == "1" ]] || { echo "FAIL: US LIR assigning GB RIPE subnet in GB must be native"; exit 1; }
 [[ "$(resolve_is_native_ip "DE" "GB" "FR" "ASSIGNED PA" "0")" == "0" ]]              || { echo "FAIL: child subnet country mismatch must be broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "HK" "US" "" "ALLOCATED PA" "0")" == "0" ]]               || { echo "FAIL: parent country mismatch without child subnet must be broadcast"; exit 1; }
 
@@ -130,6 +130,22 @@ printf "HTTP/2 403 \r\nserver: cloudflare\r\ncf-mitigated: challenge\r\ncf-ray: 
 printf "<html><head><title>Just a moment...</title></head></html>" >"$TMP_WB"
 [[ "$(classify_cf_waf_response "403" "$TMP_WH" "$TMP_WB")" == "challenge|LHR|cf_mitigated" ]] || { echo "FAIL: CF cf-mitigated challenge"; exit 1; }
 
+printf "HTTP/2 200 \r\nserver: cloudflare\r\ncf-ray: 89abcdef-HKG\r\n\r\n" >"$TMP_WH"
+printf "<html><head><title>Online Courses | Udemy</title></head><body><script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script><div class=\"cf-turnstile\"></div></body></html>" >"$TMP_WB"
+[[ "$(classify_cf_waf_response "200" "$TMP_WH" "$TMP_WB")" == "pass|HKG|http_200" ]] || { echo "FAIL: CF 200 with jsd/precursor beacon must pass"; exit 1; }
+
+printf "HTTP/2 403 \r\nserver: cloudflare\r\ncf-ray: 89abcdef-ICN\r\n\r\n" >"$TMP_WH"
+printf "error code: 1006" >"$TMP_WB"
+[[ "$(classify_cf_waf_response "403" "$TMP_WH" "$TMP_WB")" == "block|ICN|cf_block_403" ]] || { echo "FAIL: CF plain error code: 1006 block"; exit 1; }
+
+printf "HTTP/2 403 \r\nserver: cloudflare\r\ncf-ray: 89abcdef-LAX\r\n\r\n" >"$TMP_WH"
+printf "<html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1></body></html>" >"$TMP_WB"
+[[ "$(classify_cf_waf_response "403" "$TMP_WH" "$TMP_WB")" == "block|LAX|cf_block_403" ]] || { echo "FAIL: CF Attention Required blocked HTML"; exit 1; }
+
+printf "HTTP/2 301 \r\nserver: cloudflare\r\nlocation: https://www.example.com/\r\ncf-ray: 89abcdef-SIN\r\n\r\n" >"$TMP_WH"
+: >"$TMP_WB"
+[[ "$(classify_cf_waf_response "301" "$TMP_WH" "$TMP_WB")" == "err|SIN|http_301" ]] || { echo "FAIL: CF unfollowed 301 edge redirect must abstain (err)"; exit 1; }
+
 printf "HTTP/2 503 \r\nserver: cloudflare\r\ncf-ray: 89abcdef-SIN\r\n\r\n" >"$TMP_WH"
 printf "<html><body>503 Upstream Service Temporarily Unavailable</body></html>" >"$TMP_WB"
 [[ "$(classify_cf_waf_response "503" "$TMP_WH" "$TMP_WB")" == "err|SIN|http_503" ]] || { echo "FAIL: CF origin 503 must not be challenge"; exit 1; }
@@ -138,8 +154,10 @@ rm -f "$TMP_WH" "$TMP_WB"
 [[ "$(aggregate_cf_waf_quorum "GB" "LHR" "err||http_000" "err||http_000" "err||http_000")" == "bad|||http_000" ]] || { echo "FAIL: CF trace-only fake-pass guard"; exit 1; }
 [[ "$(aggregate_cf_waf_quorum "GB" "LHR" "pass|LHR|http_200" "pass|LHR|http_200" "challenge|LHR|cf_mitigated")" == "pass|GB||LHR" ]] || { echo "FAIL: CF 2/3 pass single-site JA3 guard"; exit 1; }
 [[ "$(aggregate_cf_waf_quorum "GB" "LHR" "pass|LHR|http_200" "challenge|LHR|cf_mitigated" "challenge|LHR|cf_mitigated")" == "captcha|GB||LHR" ]] || { echo "FAIL: CF 2/3 challenge quorum"; exit 1; }
+[[ "$(aggregate_cf_waf_quorum "KR" "ICN" "pass|ICN|http_200" "challenge|ICN|cf_mitigated" "block|ICN|cf_block_403")" == "captcha|KR||ICN" ]] || { echo "FAIL: CF mixed challenge+block quorum"; exit 1; }
+[[ "$(aggregate_cf_waf_quorum "KR" "ICN" "pass|ICN|http_200" "block|ICN|cf_block_403" "err||http_000")" == "captcha|KR||ICN" ]] || { echo "FAIL: CF 1-block 1-pass 1-err conservative captcha"; exit 1; }
 
-fit40=$(_fit_spinner_prefix "[185.145.*.*]# 正在检测邮局连通性及 DNSBL 黑名单 ..." 32)
+fit40=$(_fit_spinner_prefix "[203.0.*.*]# 正在检测邮局连通性及 DNSBL 黑名单 ..." 32)
 (( $(display_width "$fit40") <= 32 )) || { echo "FAIL: _fit_spinner_prefix width > 32"; exit 1; }
 if command -v python3 >/dev/null 2>&1; then
     python3 - "$TMP_LIB" <<'"'"'PY'"'"'
@@ -150,7 +168,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
 cmd = [
     "bash", "-c",
     f"source {lib_path!r}; "
-    "start_spinner \"185.145.*.*\" \"正在检测邮局连通性及 DNSBL 黑名单 ...\" 82; "
+    "start_spinner \"203.0.*.*\" \"正在检测邮局连通性及 DNSBL 黑名单 ...\" 82; "
     "(sleep 0.35) & wait; stop_spinner; echo DONE_OK"
 ]
 p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
