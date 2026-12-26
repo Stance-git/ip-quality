@@ -37,6 +37,10 @@ if grep -qF "check.place" "$TARGET"; then
     echo "FAIL: Found forbidden third-party endpoint check.place in $TARGET!" >&2
     exit 1
 fi
+if grep -qiE "duckduckgo|DuckGo|w_ddg" "$TARGET" "$SCRIPT_DIR/README.md" "$SCRIPT_DIR/README_EN.md"; then
+    echo "FAIL: Found residual DuckDuckGo/DuckGo reference in $SCRIPT_DIR!" >&2
+    exit 1
+fi
 if grep -v 'user:pass@host:port' "$TARGET" | grep -qE 'socks5h?://[^ "<>]+@'; then
     echo "FAIL: Found hardcoded proxy credentials in $TARGET!" >&2
     exit 1
@@ -95,6 +99,95 @@ sample_anycast_cidrs="1.1.1.0/24
 [[ "$(resolve_is_native_ip "FR" "FR" "FR" "ASSIGNED ANYCAST" "0")" == "0" ]]         || { echo "FAIL: RIR ANYCAST must be broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "HK" "US" "US" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: cross-country BGP broadcast"; exit 1; }
 [[ "$(resolve_is_native_ip "JP" "HK" "SG" "ALLOCATED PA" "0")" == "0" ]]             || { echo "FAIL: subnet country mismatch"; exit 1; }
+[[ "$(resolve_is_native_ip "GB" "US" "GB" "ASSIGNED PA DF-GB-158" "0")" == "1" ]]    || { echo "FAIL: US LIR assigning GB RIPE subnet in GB must be native"; exit 1; }
+[[ "$(resolve_is_native_ip "DE" "GB" "FR" "ASSIGNED PA" "0")" == "0" ]]              || { echo "FAIL: child subnet country mismatch must be broadcast"; exit 1; }
+[[ "$(resolve_is_native_ip "HK" "US" "" "ALLOCATED PA" "0")" == "0" ]]               || { echo "FAIL: parent country mismatch without child subnet must be broadcast"; exit 1; }
+
+# Verify Google Search & Cloudflare WAF passive classifiers and quorum logic
+TMP_WH=$(mktemp)
+TMP_WB=$(mktemp)
+printf "HTTP/1.1 200 Connection established\r\nLocation: http://evil-proxy.local/sorry/\r\n\r\nHTTP/2 200 \r\nserver: gws\r\n\r\n" >"$TMP_WH"
+printf "<!DOCTYPE html><html lang=\"en-GB\"><head><title>Google Search</title></head><body><meta content=\"0;url=/httpservice/retry/enablejs?sei=abc\" http-equiv=\"refresh\"></body></html>" >"$TMP_WB"
+[[ "$(classify_google_web_response "200" "$TMP_WH" "$TMP_WB")" == "pass|GB|http_200" ]] || { echo "FAIL: Google enablejs en-GB"; exit 1; }
+
+printf "HTTP/2 200 \r\nserver: gws\r\n\r\n" >"$TMP_WH"
+printf "<html><head><title>Google</title><script>if(a.pathname.indexOf(\"/sorry/index\")>-1)reload();</script></head><body><div class=\"uU7dJb O3yKUb\">United States</div></body></html>" >"$TMP_WB"
+[[ "$(classify_google_web_response "200" "$TMP_WH" "$TMP_WB")" == "pass|US|http_200" ]] || { echo "FAIL: Google JS /sorry/index false-positive guard"; exit 1; }
+
+printf "HTTP/2 302 \r\nlocation: https://www.google.com/sorry/index?continue=https://www.google.com/search\r\n\r\n" >"$TMP_WH"
+: >"$TMP_WB"
+[[ "$(classify_google_web_response "302" "$TMP_WH" "$TMP_WB")" == "captcha||google_sorry" ]] || { echo "FAIL: Google 302 /sorry/"; exit 1; }
+
+printf "HTTP/2 302 \r\nlocation: https://www.google.cn/\r\n\r\n" >"$TMP_WH"
+: >"$TMP_WB"
+[[ "$(classify_google_web_response "302" "$TMP_WH" "$TMP_WB")" == "cn|CN|google_cn" ]] || { echo "FAIL: Google CN redirect"; exit 1; }
+
+printf "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n" >"$TMP_WH"
+printf "<html><body>Welcome to Hotel Wi-Fi Login Portal</body></html>" >"$TMP_WB"
+[[ "$(classify_google_web_response "200" "$TMP_WH" "$TMP_WB")" == "bad||http_200" ]] || { echo "FAIL: Google captive portal 200 guard"; exit 1; }
+
+printf "HTTP/2 403 \r\nserver: cloudflare\r\ncf-mitigated: challenge\r\ncf-ray: 89abcdef-LHR\r\n\r\n" >"$TMP_WH"
+printf "<html><head><title>Just a moment...</title></head></html>" >"$TMP_WB"
+[[ "$(classify_cf_waf_response "403" "$TMP_WH" "$TMP_WB")" == "challenge|LHR|cf_mitigated" ]] || { echo "FAIL: CF cf-mitigated challenge"; exit 1; }
+
+printf "HTTP/2 503 \r\nserver: cloudflare\r\ncf-ray: 89abcdef-SIN\r\n\r\n" >"$TMP_WH"
+printf "<html><body>503 Upstream Service Temporarily Unavailable</body></html>" >"$TMP_WB"
+[[ "$(classify_cf_waf_response "503" "$TMP_WH" "$TMP_WB")" == "err|SIN|http_503" ]] || { echo "FAIL: CF origin 503 must not be challenge"; exit 1; }
+rm -f "$TMP_WH" "$TMP_WB"
+
+[[ "$(aggregate_cf_waf_quorum "GB" "LHR" "err||http_000" "err||http_000" "err||http_000")" == "bad|||http_000" ]] || { echo "FAIL: CF trace-only fake-pass guard"; exit 1; }
+[[ "$(aggregate_cf_waf_quorum "GB" "LHR" "pass|LHR|http_200" "pass|LHR|http_200" "challenge|LHR|cf_mitigated")" == "pass|GB||LHR" ]] || { echo "FAIL: CF 2/3 pass single-site JA3 guard"; exit 1; }
+[[ "$(aggregate_cf_waf_quorum "GB" "LHR" "pass|LHR|http_200" "challenge|LHR|cf_mitigated" "challenge|LHR|cf_mitigated")" == "captcha|GB||LHR" ]] || { echo "FAIL: CF 2/3 challenge quorum"; exit 1; }
+
+fit40=$(_fit_spinner_prefix "[185.145.*.*]# 正在检测邮局连通性及 DNSBL 黑名单 ..." 32)
+(( $(display_width "$fit40") <= 32 )) || { echo "FAIL: _fit_spinner_prefix width > 32"; exit 1; }
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP_LIB" <<'"'"'PY'"'"'
+import os, pty, fcntl, termios, struct, select, subprocess, sys, time
+lib_path = sys.argv[1]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+cmd = [
+    "bash", "-c",
+    f"source {lib_path!r}; "
+    "start_spinner \"185.145.*.*\" \"正在检测邮局连通性及 DNSBL 黑名单 ...\" 82; "
+    "(sleep 0.35) & wait; stop_spinner; echo DONE_OK"
+]
+p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+buf = b""
+deadline = time.time() + 4.0
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            c = os.read(master, 4096)
+            if not c:
+                break
+            buf += c
+        except OSError:
+            break
+    if p.poll() is not None:
+        while True:
+            r2, _, _ = select.select([master], [], [], 0.05)
+            if not r2:
+                break
+            try:
+                c2 = os.read(master, 4096)
+                if not c2:
+                    break
+                buf += c2
+            except OSError:
+                break
+        break
+os.close(master)
+assert p.returncode == 0, f"PTY spinner test timed out or failed: rc={p.returncode}"
+txt = buf.decode("utf-8", "replace")
+assert "DONE_OK" in txt, f"Missing DONE_OK in {txt!r}"
+assert "\x1b[?7l" in txt and "\x1b[?7h" in txt, f"Missing DEC auto-wrap escape in {txt!r}"
+assert "\n" not in txt.split("DONE_OK")[0], f"Spinner wrapped onto newline: {txt!r}"
+PY
+fi
 
 # Verify 7-DB Atomic City/Region/Postal/Coords/Timezone Consensus & RFC 8805 Geofeed / PTR tie-break
 kc_candidates="ipinfo|1.4|US|Missouri|Kansas City|64106|39.0997|-94.5786|America/Chicago||

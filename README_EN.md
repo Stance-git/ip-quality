@@ -9,8 +9,8 @@ A fast, concurrent, ad-free Bash script for IPv4/IPv6 IP quality analysis, autho
 - **Authoritative RIR & BGP Metadata**: Queries RIPE NCC, 5-RIR RDAP, and ASN DNS mirrors directly for ASN, org, prefix assignment, IP lease platforms (`IPXO`, `LARUS`, `InterLIR`, etc.), Native vs. Broadcast status, and BGP routing history.
 - **Multi-Source Risk & 7-DB Atomic Geo Consensus**: Aggregates IPPure, IPForAI (IP2Proxy PX12), ipregistry, Scamalytics, IPWHOIS, IPinfo, IPQuery, ip-api, and IPLark for residential/hosting classification, 0–100 risk scores, and proxy/VPN/Tor/abuse factors; uses **7-DB atomic city/postal/coords/timezone clustering + WHOIS `RFC 8805 Geofeed` LPM + PTR IATA tie-breaking** to eliminate cross-DB stitching on leased subnets (e.g., IPXO).
 - **Google & Meta Real-Time Geo**: Detects server-side IP geolocation perceived by Google and Meta, highlighting CN/restricted misrouting and cross-country drift.
-- **Global, AI, Search/WAF Risk Access & Smart Regional Unlock**: Tests 7 global platforms, 5 AI services, 4 passive single-shot **Search & Web Risk Access** checks (Google Search, DuckDuckGo, Cloudflare WAF, and Wikimedia `blocks|globalblocks` API — zero CAPTCHA interaction), and auto-selected regional streaming suites based on detected country (distinguishing Native vs. DNS unlock).
-- **Email Deliverability & Reputation**: Runs Port 25 ESMTP handshakes across 10 major MX providers (compatible with SOCKS5 proxies), alongside FCrDNS checks, Spamhaus authoritative NS, MXToolbox, Blocklist.de, StopForumSpam, and 36 DNSBLs.
+- **Global, AI, Search/WAF Risk Access & Smart Regional Unlock**: Tests 7 global platforms, 5 AI services, 3 passive single-shot **Search & Web Risk Access** checks (Google Search, multi-zone dual-stack Cloudflare WAF quorum, and Wikimedia `blocks|globalblocks` API — zero CAPTCHA interaction), and auto-selected regional streaming suites based on detected country (distinguishing Native vs. DNS unlock).
+- **Email Deliverability & Dual-Stack Reputation**: Runs Port 25 ESMTP handshakes across 10 major MX providers (compatible with SOCKS5 proxies), alongside FCrDNS checks, Spamhaus authoritative NS, MXToolbox, Blocklist.de, StopForumSpam, and concurrent dual-stack DNSBLs (36 IPv4 / 17 RFC 5782 IPv6 RBLs).
 - **Lossless Report Image & Exports**: Built-in dark-card renderer converts reports to lossless PNG via [wsrv.nl](https://wsrv.nl/) and uploads to uncompressed permanent hosts ([Freeimage.host](https://freeimage.host/) primary, [BeeIMG](https://beeimg.com/) and [pomf2.lain.la](https://pomf2.lain.la/) failover); supports masked IPs, dual-stack SOCKS5, JSON stdout (`-j`), and local `.txt`/`.ansi`/`.json`/`.svg` exports.
 
 ## Quick Start
@@ -84,7 +84,7 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 
 - **Global**: TikTok, Disney+, Netflix, YouTube Premium, Amazon Prime Video, Spotify, Reddit
 - **AI**: ChatGPT, Claude, Gemini, Grok, Meta AI
-- **Search & Web Risk Access (Passive Single-Shot)**: Google Search (`200` Clean vs `429`/`/sorry/` CAPTCHA), DuckDuckGo (`200` Clean vs `202`/`418` anomaly gate), Cloudflare WAF (`cf-mitigated: challenge` passive header check), Wikipedia Edit (`blocks|globalblocks` official API)
+- **Search & Web Risk Access (Passive Single-Shot)**: Google Search (`200` Clean vs `429`/`/sorry/` CAPTCHA & `google.cn` misrouting), Cloudflare WAF (3-zone dual-stack `cf-mitigated: challenge` & edge block quorum), Wikipedia Edit (`blocks|globalblocks` official API)
 
 | Region (`-R`) | Services |
 | --- | --- |
