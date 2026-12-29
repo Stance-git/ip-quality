@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 SCRIPT_VERSION="v2026.12.28"
+IP_MOD_VERSION="$SCRIPT_VERSION"
 PROJECT_URL="https://github.com/Stance-git/ip-quality"
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -44,17 +45,15 @@ HAS_V4=0
 HAS_V6=0
 IPV4=""
 IPV6=""
+PRIMARY_CC=""
 USE_NIC=""
 RAW_PROXY=""
 PROXY_LOCAL=""
 PROXY_REMOTE=""
 PROXY_IS_SOCKS=0
 
-# W3C UA-Reduction compliant Chrome 159 UA + authentic GREASE permutation (seed=159)
-# with specific non-integer full build version in Client Hints (159.0.8154.117).
 UA_CHROME="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 UA_ANDROID="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
-UA_PASTE="IPQuality-Check/2026.12 (+https://github.com/Stance-git/ip-quality)"
 SEC_CH_UA='"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'
 SEC_CH_UA_FULL_VERSION="159.0.8154.117"
 SEC_CH_UA_FULL_VERSION_LIST="\"Google Chrome\";v=\"${SEC_CH_UA_FULL_VERSION}\", \"Not/A)Brand\";v=\"8.0.0.0\", \"Chromium\";v=\"${SEC_CH_UA_FULL_VERSION}\""
@@ -63,6 +62,8 @@ MAIN_PID=$$
 SPINNER_PID=""
 WORK_ROOT=""
 JSON_REPORTS=()
+IP_ANSI_REPORTS=()
+IP_MD_SECTIONS=()
 
 declare -A L
 
@@ -79,7 +80,148 @@ cleanup_all() {
 trap 'cleanup_all' EXIT
 trap 'cleanup_all; exit 130' INT TERM
 
-# Detect live terminal column width on stderr / controlling TTY (0 if unknown)
+read_live_mem_kb() {
+    local proc_mem="${SDP_PROC_MEMINFO:-/proc/meminfo}"
+    local proc_cg="${SDP_PROC_CGROUP:-/proc/self/cgroup}"
+    local cg_root="${SDP_CGROUP_ROOT:-/sys/fs/cgroup}"
+    cg_root="${cg_root%/}"
+    [[ -z "$cg_root" ]] && cg_root="/sys/fs/cgroup"
+
+    local mt=0 ma=0 mf=0 mb=0 mc=0 msr=0 st=0 sf=0 k v _
+    local have_mem=0 has_ma_field=0 have_sw=0
+    if [[ -r "$proc_mem" ]]; then
+        while read -r k v _; do
+            case "$k" in
+                MemTotal:)     mt=$v ;;
+                MemAvailable:) ma=$v; has_ma_field=1 ;;
+                MemFree:)      mf=$v ;;
+                Buffers:)      mb=$v ;;
+                Cached:)       mc=$v ;;
+                SReclaimable:) msr=$v ;;
+                SwapTotal:)    st=$v ;;
+                SwapFree:)     sf=$v; have_sw=1 ;;
+            esac
+        done <"$proc_mem"
+    fi
+    if ((has_ma_field == 0 && mt > 0)); then
+        ma=$((mf + mb + mc + msr))
+        ((ma > mt)) && ma=$mt
+    fi
+    if ((mt > 0 || has_ma_field == 1)); then
+        ((ma < 0)) && ma=0
+        have_mem=1
+    fi
+
+    # Clamp against every ancestor cgroup v2 / v1 layer's own remaining headroom (prevents parent-slice exhaustion blind spots)
+    local cg2_leaf="" cg_sub="" cg1_sub=""
+    if [[ -r "$proc_cg" ]]; then
+        cg_sub=$(awk -F: '$1 == "0" {print $3; exit}' "$proc_cg" 2>/dev/null || true)
+        cg1_sub=$(awk -F: '("," $2 ",") ~ /,memory,/ {print $3; exit}' "$proc_cg" 2>/dev/null || true)
+    fi
+    if [[ -n "$cg_sub" && -d "${cg_root}${cg_sub%/}" ]]; then
+        cg2_leaf="${cg_root}${cg_sub%/}"
+    elif [[ -r "${cg_root}/memory.max" || -r "${cg_root}/cgroup.controllers" ]]; then
+        cg2_leaf="$cg_root"
+    fi
+
+    if [[ -n "$cg2_leaf" ]]; then
+        local walk="$cg2_leaf" sw_zero=0
+        while [[ "$walk" == "$cg_root" || "$walk" == "${cg_root}/"* ]]; do
+            if [[ -r "$walk/memory.max" ]]; then
+                local v_max
+                v_max=$(cat "$walk/memory.max" 2>/dev/null || true)
+                if [[ "$v_max" =~ ^[0-9]+$ ]] && ((v_max > 0)); then
+                    local cg_lim_kb=$((v_max / 1024))
+                    local ccur=0 cfile=0 cshm=0
+                    [[ -r "$walk/memory.current" ]] && ccur=$(cat "$walk/memory.current" 2>/dev/null || echo 0)
+                    if [[ -r "$walk/memory.stat" ]]; then
+                        read -r cfile cshm < <(awk '$1=="file"{f=$2} $1=="shmem"{s=$2} END{printf "%s %s\n", f+0, s+0}' "$walk/memory.stat" 2>/dev/null || echo "0 0")
+                    fi
+                    [[ "$ccur" =~ ^[0-9]+$ ]] || ccur=0
+                    [[ "$cfile" =~ ^[0-9]+$ ]] || cfile=0
+                    [[ "$cshm" =~ ^[0-9]+$ ]] || cshm=0
+                    # Exclude unevictable shmem/tmpfs from reclaimable page-cache estimate at this exact cgroup layer
+                    local evict_b=$((cfile > cshm ? cfile - cshm : 0))
+                    local cg_used_b=$((ccur > evict_b ? ccur - evict_b : 0))
+                    local cg_av_kb=$((v_max > cg_used_b ? (v_max - cg_used_b) / 1024 : 0))
+                    ((mt == 0 || cg_lim_kb < mt)) && mt=$cg_lim_kb
+                    if ((have_mem == 0 || cg_av_kb < ma)); then
+                        ma=$cg_av_kb
+                    fi
+                    have_mem=1
+                fi
+            fi
+            if [[ -r "$walk/memory.swap.max" ]]; then
+                local v_sw
+                v_sw=$(cat "$walk/memory.swap.max" 2>/dev/null || true)
+                if [[ "$v_sw" == "0" ]]; then
+                    sw_zero=1
+                elif [[ "$v_sw" =~ ^[0-9]+$ ]]; then
+                    local sw_lim_kb=$((v_sw / 1024))
+                    local sw_cur_b=0
+                    [[ -r "$walk/memory.swap.current" ]] && sw_cur_b=$(cat "$walk/memory.swap.current" 2>/dev/null || echo 0)
+                    [[ "$sw_cur_b" =~ ^[0-9]+$ ]] || sw_cur_b=0
+                    local sw_rem_kb=$((v_sw > sw_cur_b ? (v_sw - sw_cur_b) / 1024 : 0))
+                    ((st == 0 || sw_lim_kb < st)) && st=$sw_lim_kb
+                    if ((have_sw == 0 || sw_rem_kb < sf)); then
+                        sf=$sw_rem_kb
+                    fi
+                    have_sw=1
+                fi
+            fi
+            [[ "$walk" == "$cg_root" ]] && break
+            walk="${walk%/*}"
+            [[ -z "$walk" ]] && break
+        done
+        if ((sw_zero == 1)); then
+            st=0; sf=0
+        fi
+    else
+        local cg1_root="${cg_root}/memory"
+        local cg1_dir="$cg1_root"
+        [[ -n "$cg1_sub" && -d "${cg1_root}${cg1_sub%/}" ]] && cg1_dir="${cg1_root}${cg1_sub%/}"
+        local walk1="$cg1_dir"
+        while [[ "$walk1" == "$cg1_root" || "$walk1" == "${cg1_root}/"* ]]; do
+            if [[ -r "$walk1/memory.limit_in_bytes" ]]; then
+                local c1max="" c1hier="" c1cur=0 c1cache=0 c1shm=0
+                c1max=$(cat "$walk1/memory.limit_in_bytes" 2>/dev/null || true)
+                if [[ -r "$walk1/memory.stat" ]]; then
+                    read -r c1cache c1shm c1hier < <(awk '
+                        $1=="total_cache" || ($1=="cache" && !c){c=$2}
+                        $1=="total_shmem" || ($1=="shmem" && !s){s=$2}
+                        $1=="hierarchical_memory_limit"{h=$2}
+                        END{printf "%s %s %s\n", c+0, s+0, h}
+                    ' "$walk1/memory.stat" 2>/dev/null || echo "0 0 ")
+                fi
+                if [[ "$c1hier" =~ ^[0-9]+$ ]] && ((c1hier > 0)) && { ! [[ "$c1max" =~ ^[0-9]+$ ]] || ((c1hier < c1max)); }; then
+                    c1max="$c1hier"
+                fi
+                if [[ "$c1max" =~ ^[0-9]+$ ]] && ((c1max > 0 && c1max < 9000000000000000)); then
+                    local cg1_lim_kb=$((c1max / 1024))
+                    [[ -r "$walk1/memory.usage_in_bytes" ]] && c1cur=$(cat "$walk1/memory.usage_in_bytes" 2>/dev/null || echo 0)
+                    [[ "$c1cur" =~ ^[0-9]+$ ]] || c1cur=0
+                    [[ "$c1cache" =~ ^[0-9]+$ ]] || c1cache=0
+                    [[ "$c1shm" =~ ^[0-9]+$ ]] || c1shm=0
+                    local ev1_b=$((c1cache > c1shm ? c1cache - c1shm : 0))
+                    local cg1_used_b=$((c1cur > ev1_b ? c1cur - ev1_b : 0))
+                    local cg1_av_kb=$((c1max > cg1_used_b ? (c1max - cg1_used_b) / 1024 : 0))
+                    ((mt == 0 || cg1_lim_kb < mt)) && mt=$cg1_lim_kb
+                    if ((have_mem == 0 || cg1_av_kb < ma)); then
+                        ma=$cg1_av_kb
+                    fi
+                    have_mem=1
+                fi
+            fi
+            [[ "$walk1" == "$cg1_root" ]] && break
+            walk1="${walk1%/*}"
+            [[ -z "$walk1" ]] && break
+        done
+    fi
+
+    ((have_mem == 0)) && ma=-1
+    printf '%s|%s|%s|%s\n' "${mt:-0}" "$ma" "${st:-0}" "${sf:-0}"
+}
+
 _detect_tty_cols() {
     local sz="" cols=""
     if sz=$(stty size <&2 2>/dev/null); then
@@ -104,6 +246,7 @@ _detect_tty_cols() {
 }
 
 # Fit "[tag]# msg" strictly inside max_cols display columns (CJK-aware, UTF-8 boundary safe)
+# Prevents narrow SSH / mobile terminals (e.g. 40 cols) from auto-wrapping spinner frames onto new lines.
 _fit_spinner_prefix() {
     local raw_prefix="$1" max_cols="${2:-0}"
     if ! [[ "$max_cols" =~ ^[0-9]+$ ]] || ((max_cols <= 0)); then
@@ -187,14 +330,14 @@ _fit_spinner_prefix() {
 }
 
 start_spinner() {
-    local ip_label="$1" msg="$2" pct="$3"
+    local tag_label="$1" msg="$2" pct="$3"
     stop_spinner
     [[ $MODE_JSON -eq 1 || ! -t 2 ]] && return 0
     (
         trap 'exit 0' TERM INT HUP
         local frames=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local idx=0 tick=0 cols=0 last_cols=-1
-        local raw_pfx="[${ip_label}]# ${msg}" fit_pfx="[${ip_label}]# ${msg}"
+        local raw_pfx="[${tag_label}]# ${msg}" fit_pfx="[${tag_label}]# ${msg}"
         local sfx_reserve=8
         while kill -0 "$MAIN_PID" 2>/dev/null; do
             if ((tick % 10 == 0)); then
@@ -264,6 +407,7 @@ init_lang() {
         L[s1_title]="1. Basic Information"
         L[s1_asn]="ASN:                "
         L[s1_noasn]="Not Assigned"
+        L[s1_unkasn]="Unknown"
         L[s1_org]="Organization:       "
         L[s1_l2]="Prefix Assignment:  "
         L[s1_hist]="Prefix History:     "
@@ -281,10 +425,13 @@ init_lang() {
         L[s1_attr]="IP Attributes:      "
         L[s1_native]=" Native IP "
         L[s1_bcast]=" Broadcast "
+        L[s1_unver]=" Unverified "
         L[s1_dual_isp]=" Dual-ISP Residential "
         L[s1_isp]=" Residential ISP "
         L[s1_single_host]=" Single-ISP Hosting "
+        L[s1_ent]=" Enterprise / Edu "
         L[s1_hosting]=" Datacenter / Cloud "
+        L[s1_own_unk]=" Unknown Type "
 
         L[s2_title]="2. IP Type Attributes"
         L[s2_db]="Database:  "
@@ -327,9 +474,12 @@ init_lang() {
         L[s6_title]="6. Email Connectivity & Reputation Check"
         L[s6_p25]="Port 25 Outbound:   "
         L[s6_p25_ok]="${Font_Green}Available (ESMTP Handshake OK)${Font_Suffix}"
+        L[s6_p25_banner]="${Font_Yellow}Port Open (220 Banner Only, EHLO Incomplete)${Font_Suffix}"
         L[s6_p25_no]="${Font_Red}Blocked (Outbound Timeout/Refused)${Font_Suffix}"
         L[s6_p25_rej]="${Font_Yellow}Port Open, Policy/RBL Rejected (421/554)${Font_Suffix}"
         L[s6_p25_px_no]="${Font_Red}Blocked (Proxy or Remote Node Restricts Port 25)${Font_Suffix}"
+        L[s6_p25_no6]="${Font_D}Untested (Remote MX Lack IPv6 AAAA)${Font_Suffix}"
+        L[s6_p25_dnserr]="${Font_Yellow}Untested (MX DNS Lookup Failed)${Font_Suffix}"
         L[s6_p25_listen]=" ${Font_D}[Local :25 listened; tested via ephemeral port]${Font_Suffix}"
         L[s6_rdns]="Mail rDNS/FCrDNS:   "
         L[s6_conn]="Direct MX Delivery: "
@@ -340,6 +490,7 @@ init_lang() {
         L[s6_bl_clean]="${Font_Green}Clean ${Font_B}"
         L[s6_bl_mark]="${Font_Yellow}Policy/Mark ${Font_B}"
         L[s6_bl_hit]="${Font_Red}Listed ${Font_B}"
+        L[s6_bl_err]="${Font_Yellow}DNS Query Timeout / Unavailable${Font_Suffix}"
         L[s6_bl_hits_lbl]="Listed RBLs:        "
     else
         L[err_param]="错误：参数无效或存在冲突！"
@@ -352,9 +503,9 @@ init_lang() {
         L[err_v6]="错误：IPv6 网络不可用！"
         L[err_net]="错误：未能检测到可用的公网 IPv4 或 IPv6 出口！"
 
-        L[prog_db]="正在聚合多源 IP 质量数据库 ..."
+        L[prog_db]="正在查询多源 IP 质量数据库 ..."
         L[prog_media]="正在检测跨国流媒体及 AI 服务 ..."
-        L[prog_reg]="正在按所属地区智能检测流媒体解锁 ..."
+        L[prog_reg]="正在检测地区流媒体解锁 ..."
         L[prog_mail]="正在检测邮局连通性及 DNSBL 黑名单 ..."
         L[prog_img]="正在生成并上传 PNG 报告图片 ..."
         L[img_url]="报告图片："
@@ -369,6 +520,7 @@ init_lang() {
         L[s1_title]="一、基础信息"
         L[s1_asn]="自治系统号：    "
         L[s1_noasn]="未分配"
+        L[s1_unkasn]="未知"
         L[s1_org]="组织：          "
         L[s1_l2]="网段归属：      "
         L[s1_hist]="网段历史：      "
@@ -386,10 +538,13 @@ init_lang() {
         L[s1_attr]="IP属性：        "
         L[s1_native]=" 原生IP "
         L[s1_bcast]=" 广播IP "
+        L[s1_unver]=" 归属待验 "
         L[s1_dual_isp]=" 双ISP家宽 "
         L[s1_isp]=" 家宽ISP "
         L[s1_single_host]=" 单ISP托管 "
+        L[s1_ent]=" 政企/教育网 "
         L[s1_hosting]=" 机房/云托管 "
+        L[s1_own_unk]=" 类型未知 "
 
         L[s2_title]="二、IP类型属性"
         L[s2_db]="数据库：   "
@@ -432,9 +587,12 @@ init_lang() {
         L[s6_title]="六、邮局连通性及邮件信誉检测"
         L[s6_p25]="25端口投递出站："
         L[s6_p25_ok]="${Font_Green}可用（ESMTP 握手正常）${Font_Suffix}"
+        L[s6_p25_banner]="${Font_Yellow}端口连通（仅收到 220 欢迎语，EHLO 未完成）${Font_Suffix}"
         L[s6_p25_no]="${Font_Red}阻断（出站连接超时/拒绝）${Font_Suffix}"
         L[s6_p25_rej]="${Font_Yellow}端口连通，但被远端邮局策略拒收 (421/554)${Font_Suffix}"
         L[s6_p25_px_no]="${Font_Red}不可达（代理或远端节点阻断 25 端口）${Font_Suffix}"
+        L[s6_p25_no6]="${Font_D}未测（测试邮局 MX 均无 IPv6 记录）${Font_Suffix}"
+        L[s6_p25_dnserr]="${Font_Yellow}待验（MX 域名解析失败）${Font_Suffix}"
         L[s6_p25_listen]=" ${Font_D}[本机已监听25端口，通过临时源端口实测出站]${Font_Suffix}"
         L[s6_rdns]="邮局rDNS校验：  "
         L[s6_conn]="主流邮局直投：  "
@@ -445,8 +603,23 @@ init_lang() {
         L[s6_bl_clean]="${Font_Green}正常 ${Font_B}"
         L[s6_bl_mark]="${Font_Yellow}策略标记 ${Font_B}"
         L[s6_bl_hit]="${Font_Red}黑名单 ${Font_B}"
+        L[s6_bl_err]="${Font_Yellow}DNS 查询超时或解析器不可用${Font_Suffix}"
         L[s6_bl_hits_lbl]="命中黑名单：    "
     fi
+}
+
+mod_ver_tag() {
+    local v="${1:-$SCRIPT_VERSION}"
+    if [[ "$LANG_CODE" == "en" ]]; then
+        printf 'Version: %s' "$v"
+    else
+        printf '脚本版本：%s' "$v"
+    fi
+}
+
+show_versions() {
+    printf 'IP Quality Check (%s) %s\n' "$PROJECT_URL" "$SCRIPT_VERSION"
+    exit 0
 }
 
 show_help() {
@@ -458,25 +631,24 @@ Usage:
 Options:
   -4                   Test IPv4 only / 仅测试 IPv4
   -6                   Test IPv6 only / 仅测试 IPv6
-  -f                   Show full IP address / 报告展示完整 IP 地址
+  -f                   Show full IP, prefix & WHOIS handles / 显示完整 IP、网段与 WHOIS 标识
   -i <iface|ip>        Specify network interface or outbound IP / 指定检测网卡或出口 IP
   -x <proxy_url>       Specify HTTP/HTTPS/SOCKS5 proxy / 指定代理 (e.g. socks5://user:pass@host:port)
   -l <cn|en>           Specify report language (default: cn) / 指定报告语言
   -E                   Shortcut for English output (-l en) / 英文报告输出
   -R <region>          Regional unlock suite: auto (default), us, jp, tw, hk, sg, kr, gb, eu, au, cn, none
-                       指定地区流媒体检测分区（默认 auto 自动识别地区，none 跳过分区检测）
   -S                   Skip Port 25 SMTP & DNSBL checks / 跳过邮局与黑名单检测
   -I, --no-img         Disable report image generation & upload / 关闭报告图片生成与上传
   -j                   Output JSON report to stdout / 输出 JSON 结果
-  -o <filepath>        Save report (.ansi / .json / .svg / .txt) / 保存报告至文件
+  -o <filepath>        Save report (.ansi / .json / .md / .svg / .txt) / 保存报告至文件
   -n                   Skip dependency check / 跳过依赖检查
   -y                   Auto-install missing dependencies / 自动安装缺失依赖
-  -h                   Show this help message / 显示帮助信息
+  -V, --version        Show version information / 显示版本信息
+  -h, --help           Show this help message / 显示帮助信息
 EOF
     exit 0
 }
 
-# ----------------------------- Badges & Formatting ----------------------------
 # Section 2 badges: 10 display columns (1 space + 8-col colored block + 1 space)
 type_badge() {
     local kind="${1,,}"
@@ -486,7 +658,7 @@ type_badge() {
                 printf " ${Back_Green}${Font_White}${Font_B}  ISP   ${Font_Suffix} " ;;
             mobile|wireless|mob|cellular|mobile_carrier)
                 printf " ${Back_Green}${Font_White}${Font_B} Mobile ${Font_Suffix} " ;;
-            proxy|vpn*|tor*|residential_proxy|datacenter_proxy|public_proxy|web_proxy)
+            proxy*|*_proxy|vpn*|tor*)
                 printf " ${Back_Red}${Font_White}${Font_B} Proxy  ${Font_Suffix} " ;;
             hosting|dch|datacenter*|server|public_cloud|cloud)
                 printf " ${Back_Red}${Font_White}${Font_B}Hosting ${Font_Suffix} " ;;
@@ -517,7 +689,7 @@ type_badge() {
                 printf " ${Back_Green}${Font_White}${Font_B}  手机  ${Font_Suffix} " ;;
             residential_proxy)
                 printf " ${Back_Red}${Font_White}${Font_B}家宽代理${Font_Suffix} " ;;
-            proxy|vpn*|tor*|datacenter_proxy|public_proxy|web_proxy)
+            proxy*|*_proxy|vpn*|tor*)
                 printf " ${Back_Red}${Font_White}${Font_B}  代理  ${Font_Suffix} " ;;
             hosting|dch|datacenter*|server|public_cloud|cloud)
                 printf " ${Back_Red}${Font_White}${Font_B}  机房  ${Font_Suffix} " ;;
@@ -604,7 +776,6 @@ center_ascii() {
     printf "%*s%s%*s" "$left" "" "$txt" "$right" ""
 }
 
-# Format region tag (e.g. "US" -> 8-col centered "[US]" + 1 trailing space = 9 cols)
 fmt_region_cell() {
     local reg="$1"
     if [[ -z "$reg" || "$reg" == "null" || "$reg" == "-" ]]; then
@@ -615,15 +786,19 @@ fmt_region_cell() {
     printf "%s " "$(center_ascii "$tag" 8)"
 }
 
-# Strip ANSI escape sequences and trim
 clean_ansi() {
     printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g; s/\\\\033\\[[0-9;]*m//g; s/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+# Expand ONLY literal \033[ ANSI CSI prefixes without decoding backslashes in untrusted text
+_expand_ansi_esc() {
+    printf '%s' "${1//\\033\[/$'\033['}"
 }
 
 # Terminal display width (ASCII/Latin=1, combining=0, CJK/Fullwidth=2)
 display_width() {
     local expanded
-    expanded=$(printf '%b' "$1")
+    expanded=$(_expand_ansi_esc "$1")
     LC_ALL=C awk '
     BEGIN {
         for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
@@ -692,16 +867,60 @@ display_width() {
     END { print total + 0 }' <<<"$expanded"
 }
 
+# Pad or truncate UTF-8/ANSI text to exact display width (right-padded with spaces)
+pad_cols_right() {
+    local txt
+    txt=$(_expand_ansi_esc "$1")
+    local target_w="$2"
+    local cur_w
+    cur_w=$(display_width "$txt")
+    if ((cur_w < target_w)); then
+        printf "%s%*s" "$txt" "$((target_w - cur_w))" ""
+    else
+        printf "%s" "$txt"
+    fi
+}
+
+# Left-pad UTF-8/ANSI text to exact display width
+pad_cols_left() {
+    local txt
+    txt=$(_expand_ansi_esc "$1")
+    local target_w="$2"
+    local cur_w
+    cur_w=$(display_width "$txt")
+    if ((cur_w < target_w)); then
+        printf "%*s%s" "$((target_w - cur_w))" "" "$txt"
+    else
+        printf "%s" "$txt"
+    fi
+}
+
+# Center UTF-8/ANSI text inside exact display width
+center_cols() {
+    local txt
+    txt=$(_expand_ansi_esc "$1")
+    local target_w="$2"
+    local cur_w
+    cur_w=$(display_width "$txt")
+    if ((cur_w >= target_w)); then
+        printf "%s" "$txt"
+        return
+    fi
+    local left=$(((target_w - cur_w) / 2))
+    local right=$((target_w - cur_w - left))
+    printf "%*s%s%*s" "$left" "" "$txt" "$right" ""
+}
+
 center_line_72() {
-    local text="$1"
+    local text
+    text=$(_expand_ansi_esc "$1")
     local w
     w=$(display_width "$text")
     local pad=$(((72 - w) / 2))
     ((pad < 0)) && pad=0
-    printf "%*s%b\n" "$pad" "" "$text"
+    printf "%*s%s\n" "$pad" "" "$text"
 }
 
-# Wrap plain UTF-8 text to at most MAX_W display columns (ASCII/Latin-2B=1, CJK=2)
 wrap_text_cols() {
     local max_w="${1:-48}" text="$2"
     LC_ALL=C awk -v MAX_W="$max_w" '
@@ -819,11 +1038,27 @@ print_section_header() {
     printf "${Font_White}${Font_B}%s${Font_Suffix} ${Font_D}%s${Font_Suffix}\n" "$title" "$rule"
 }
 
+print_sub_divider() {
+    local indent="${1:-0}"
+    local rule_w=$((72 - indent))
+    ((rule_w < 4)) && rule_w=4
+    local i rule=""
+    for ((i = 0; i < rule_w; i++)); do rule+="─"; done
+    if ((indent > 0)); then
+        printf "%*s${Font_D}%s${Font_Suffix}\n" "$indent" "" "$rule"
+    else
+        printf "${Font_D}%s${Font_Suffix}\n" "$rule"
+    fi
+}
+
 print_s1_wrapped() {
     local label="$1" text="$2" color="$3" cont_ind="${4:-}" hl_arrow="${5:-0}"
     [[ -z "$text" ]] && return 0
     local pad_w=16
     [[ "$LANG_CODE" == "en" ]] && pad_w=20
+    if [[ -n "$label" ]]; then
+        pad_w=$(display_width "$label")
+    fi
     local max_w=$((72 - pad_w))
     local lead_ind=""
     if [[ "$text" =~ ^([[:space:]]+)(.*)$ ]]; then
@@ -856,17 +1091,19 @@ print_s1_wrapped() {
             printf "%b" "$color"
             while [[ "$rest" == *"->"* ]]; do
                 seg="${rest%%->*}"
+                seg="${seg//${Font_Suffix}/${Font_Suffix}${color}}"
                 printf "%s%b" "$seg" "$arrow_ansi"
                 rest="${rest#*->}"
             done
+            rest="${rest//${Font_Suffix}/${Font_Suffix}${color}}"
             printf "%s%b\n" "$rest" "$Font_Suffix"
         else
+            out_line="${out_line//${Font_Suffix}/${Font_Suffix}${color}}"
             printf "%b%s%b\n" "$color" "$out_line" "$Font_Suffix"
         fi
     done < <(wrap_text_cols "$eff_w" "$text")
 }
 
-# Convert decimal lat/lon to DMS using awk (no bc needed)
 generate_dms() {
     local lat="$1" lon="$2"
     if [[ -z "$lat" || "$lat" == "null" || -z "$lon" || "$lon" == "null" ]]; then
@@ -893,6 +1130,174 @@ generate_dms() {
     }'
 }
 
+mask_serial() {
+    local s="$1"
+    if [[ -z "$s" || $FULL_IP -eq 1 ]]; then
+        printf '%s' "$s"
+        return
+    fi
+    local len=${#s}
+    if ((len <= 4)); then
+        printf '****'
+    elif ((len <= 8)); then
+        printf '%s****%s' "${s:0:2}" "${s: -2}"
+    else
+        local mid=$((len - 6))
+        ((mid > 8)) && mid=8
+        local stars
+        stars=$(printf '%*s' "$mid" '' | tr ' ' '*')
+        printf '%s%s%s' "${s:0:3}" "$stars" "${s: -3}"
+    fi
+}
+
+mask_fs_path() {
+    local p="$1"
+    if [[ -z "$p" || "$p" == "/" || $FULL_IP -eq 1 ]]; then
+        printf '%s' "$p"
+        return
+    fi
+    local IFS='/'
+    local out="" seg slen
+    for seg in $p; do
+        [[ -z "$seg" ]] && continue
+        slen=${#seg}
+        if ((slen <= 2)); then
+            out+="/${seg}"
+        else
+            out+="/${seg:0:1}***${seg: -1}"
+        fi
+    done
+    printf '%s' "${out:-/}"
+}
+
+# Normalize numeric risk score in [0, 100] (strips octal-prone leading zeros; rejects <0, >100, non-numeric)
+norm_risk_score() {
+    local raw="${1:-}"
+    [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+    LC_ALL=C awk -v s="$raw" 'BEGIN {
+        v = s + 0
+        if (v < 0 || v > 100) exit
+        if (index(s, ".") > 0) {
+            out = sprintf("%.2f", v)
+            sub(/0+$/, "", out)
+            sub(/\.$/, "", out)
+            print out
+        } else {
+            printf "%d\n", int(v + 0.000001)
+        }
+    }'
+}
+
+invert_env_to_risk_score() {
+    local norm
+    norm=$(norm_risk_score "${1:-}")
+    [[ -n "$norm" ]] || return 0
+    LC_ALL=C awk -v s="$norm" 'BEGIN {
+        v = 100 - (s + 0)
+        if (v < 0) v = 0
+        if (v > 100) v = 100
+        if (index(s, ".") > 0) {
+            out = sprintf("%.2f", v)
+            sub(/0+$/, "", out)
+            sub(/\.$/, "", out)
+            print out
+        } else {
+            printf "%d\n", int(v + 0.5)
+        }
+    }'
+}
+
+# Risk score bar (Green -> Yellow -> Red; lower = better)
+render_score_bar() {
+    local label="$1" disp_txt="$2" val_raw="$3" p3="$4" p4="$5" p5="$6" lbl_w="$7" risk_txt="$8"
+    local val_int="${val_raw%%.*}"
+    val_int=$((10#${val_int:-0}))
+    local val="$val_int"
+    local lbl_pad=$((16 - lbl_w))
+    ((lbl_pad < 1)) && lbl_pad=1
+
+    local bar_len
+    if ((val >= p4)); then
+        local denom=$((p5 - p4))
+        ((denom <= 0)) && denom=1
+        bar_len=$((33 + 14 * (val - p4) / denom))
+    elif ((val >= p3)); then
+        local denom=$((p4 - p3))
+        ((denom <= 0)) && denom=1
+        bar_len=$((17 + 15 * (val - p3) / denom))
+    elif ((val >= 0)); then
+        ((p3 <= 0)) && p3=1
+        bar_len=$((3 + 13 * val / p3))
+    else
+        bar_len=3
+    fi
+    local txt_len=${#disp_txt}
+    ((bar_len < txt_len + 2)) && bar_len=$((txt_len + 2))
+    ((bar_len > 47)) && bar_len=47
+
+    local pad_len=$((bar_len - txt_len - 1))
+    ((pad_len < 0)) && pad_len=0
+    local bar_str
+    bar_str="$(printf '%*s' "$pad_len" '')${disp_txt}|"
+
+    local t_green="${bar_str:0:16}"
+    local t_yellow="" t_red=""
+    ((bar_len > 16)) && t_yellow="${bar_str:16:16}"
+    ((bar_len > 32)) && t_red="${bar_str:32:bar_len-32}"
+
+    printf "${Font_Cyan}%s${L[s3_colon]}${Font_Suffix}%*s${Font_White}${Font_B}${Back_Green}%s${Back_Yellow}%s${Back_Red}%s${Font_Suffix} %b\n" \
+        "$label" "$lbl_pad" "" "$t_green" "$t_yellow" "$t_red" "$risk_txt"
+}
+
+# Performance score bar (Red -> Yellow -> Green; strict 16+16+16=48 col grid aligned with legend)
+render_perf_bar() {
+    local label="$1" val="$2" p_low="$3" p_mid="$4" p_high="$5" tier_txt="$6"
+    local lbl_w
+    lbl_w=$(display_width "$label")
+    local pad_w=16
+    local lbl_pad=$((pad_w - lbl_w))
+    ((lbl_pad < 0)) && lbl_pad=0
+
+    local bar_len
+    if ((val >= p_mid)); then
+        local denom=$((p_high - p_mid))
+        ((denom <= 0)) && denom=1
+        bar_len=$((33 + 14 * (val - p_mid) / denom))
+    elif ((val >= p_low)); then
+        local denom=$((p_mid - p_low))
+        ((denom <= 0)) && denom=1
+        bar_len=$((17 + 15 * (val - p_low) / denom))
+    elif ((val > 0)); then
+        ((p_low <= 0)) && p_low=1
+        bar_len=$((4 + 12 * val / p_low))
+    else
+        bar_len=4
+    fi
+    local disp_txt="$val"
+    local txt_len=${#disp_txt}
+    ((bar_len < txt_len + 2)) && bar_len=$((txt_len + 2))
+    ((bar_len > 47)) && bar_len=47
+
+    local pad_len=$((bar_len - txt_len - 1))
+    ((pad_len < 0)) && pad_len=0
+    local bar_str
+    bar_str="$(printf '%*s' "$pad_len" '')${disp_txt}|"
+
+    local t_red="${bar_str:0:16}"
+    local t_yellow="" t_green=""
+    ((bar_len > 16)) && t_yellow="${bar_str:16:16}"
+    ((bar_len > 32)) && t_green="${bar_str:32:bar_len-32}"
+
+    printf "${Font_Cyan}%s${Font_Suffix}%*s${Font_White}${Font_B}${Back_Red}%s${Back_Yellow}%s${Back_Green}%s${Font_Suffix} %b\n" \
+        "$label" "$lbl_pad" "" "$t_red" "$t_yellow" "$t_green" "$tier_txt"
+}
+
+kv_get() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
 # ----------------------------- Country Lookup Tables --------------------------
 _match_country_iso2_token() {
     local raw="$1"
@@ -904,7 +1309,7 @@ _match_country_iso2_token() {
         "japan") echo "JP" ;;
         "china"|"people's republic of china"|"prc"|"mainland china") echo "CN" ;;
         "hong kong"|"hong kong sar"|"hong kong sar china") echo "HK" ;;
-        "macao"|"macau"|"macao sar"|"macau sar"|"macao sar china") echo "MO" ;;
+        "macao"|"macau"|"macao sar"|"macao sar china") echo "MO" ;;
         "taiwan"|"chinese taipei") echo "TW" ;;
         "singapore") echo "SG" ;;
         "south korea"|"republic of korea"|"korea") echo "KR" ;;
@@ -1088,9 +1493,8 @@ _match_country_iso2_token() {
     esac
 }
 
-# Location string to ISO 3166-1 Alpha-2
 country_name_to_iso2() {
-    local full="$1" cand res="" stripped
+    local full="$1" cand res="" stripped=""
     [[ -z "$full" ]] && { echo ""; return; }
     cand="${full##*, }"
     res=$(_match_country_iso2_token "$cand")
@@ -1107,7 +1511,6 @@ country_name_to_iso2() {
     echo "$res"
 }
 
-# ISO 3166-1 Alpha-3 to Alpha-2
 iso3_to_iso2() {
     case "${1^^}" in
         ABW) echo "AW" ;; AFG) echo "AF" ;; AGO) echo "AO" ;; AIA) echo "AI" ;; ALA) echo "AX" ;;
@@ -1287,6 +1690,7 @@ iso2_to_display_name() {
 setup_proxy() {
     local p="$1"
     RAW_PROXY="$p"
+    unset NO_PROXY no_proxy
     if [[ "$p" =~ ^socks5h://(.*)$ ]]; then
         PROXY_IS_SOCKS=1
         PROXY_LOCAL="socks5://${BASH_REMATCH[1]}"
@@ -1300,6 +1704,17 @@ setup_proxy() {
         PROXY_LOCAL="$p"
         PROXY_REMOTE="$p"
     fi
+}
+
+resolve_a() {
+    local host="$1" ip=""
+    if command -v dig >/dev/null 2>&1; then
+        ip=$(dig +short +time=2 +tries=1 A "$host" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+    fi
+    if [[ -z "$ip" ]] && command -v getent >/dev/null 2>&1; then
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $1; exit}')
+    fi
+    printf '%s' "$ip"
 }
 
 resolve_aaaa() {
@@ -1318,26 +1733,36 @@ resolve_aaaa() {
 }
 
 curl_q() {
-    if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
-        curl -q -A "$UA_CHROME" --noproxy '*' "$@"
-    else
-        curl -q -A "$UA_CHROME" "$@"
+    local -a q_args=()
+    if [[ -n "$RAW_PROXY" ]]; then
+        q_args+=(--noproxy '')
+        [[ -n "$USE_NIC" ]] && q_args+=(--interface "$USE_NIC")
+        # Add -x only if caller did not already pass -x / --proxy explicitly
+        local has_px=0 a
+        for a in "$@"; do
+            if [[ "$a" == "-x" || "$a" == "--proxy" || "$a" == --proxy=* ]]; then
+                has_px=1; break
+            fi
+        done
+        ((has_px == 0)) && q_args+=(-x "$PROXY_REMOTE")
+    elif [[ -n "$USE_NIC" ]]; then
+        q_args+=(--noproxy '*')
     fi
+    curl -q -A "$UA_CHROME" "${q_args[@]}" "$@"
 }
 
 curl_aux() {
-    local out=""
-    if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
-        out=$(curl -q -A "$UA_CHROME" --noproxy '*' --interface "$USE_NIC" "$@" 2>/dev/null || true)
+    local -a aux_args=()
+    if [[ -n "$RAW_PROXY" ]]; then
+        aux_args+=(--noproxy '')
+        [[ -n "$USE_NIC" ]] && aux_args+=(--interface "$USE_NIC")
+        aux_args+=(-x "$PROXY_REMOTE")
+    elif [[ -n "$USE_NIC" ]]; then
+        aux_args+=(--noproxy '*' --interface "$USE_NIC")
     fi
-    if [[ -z "$out" ]]; then
-        out=$(curl -q -A "$UA_CHROME" "$@" 2>/dev/null || true)
-    fi
-    printf '%s' "$out"
+    curl -q -A "$UA_CHROME" "${aux_args[@]}" "$@" 2>/dev/null || true
 }
 
-# Stack-aware curl helper: curl_s <4|6> <url> [extra curl args...]
-# Supports true IPv4 and IPv6 testing both directly AND through dual-stack SOCKS5 proxies.
 curl_s() {
     local stack="$1"
     local url="$2"
@@ -1347,37 +1772,56 @@ curl_s() {
     [[ -n "$USE_NIC" ]] && args+=(--interface "$USE_NIC")
 
     if [[ -z "$RAW_PROXY" ]]; then
+        if [[ -n "$USE_NIC" ]]; then
+            if [[ "$stack" == "4" ]] && is_valid_ipv6 "$USE_NIC"; then return 6; fi
+            if [[ "$stack" == "6" ]] && is_valid_ipv4 "$USE_NIC"; then return 6; fi
+        fi
         args+=("-$stack")
         curl_q "${args[@]}" "$@" "$url"
         return $?
     fi
 
     if [[ $PROXY_IS_SOCKS -eq 1 ]]; then
+        local proto_stripped="${url#*://}"
+        local hostport="${proto_stripped%%/*}"
+        hostport="${hostport%%\?*}"
+        local host="$hostport"
+        local port="443"
+        [[ "$url" == http://* ]] && port="80"
+        if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            port="${BASH_REMATCH[2]}"
+        elif [[ "$hostport" =~ ^\[([^\]]+)\]$ ]]; then
+            host="${BASH_REMATCH[1]}"
+        elif [[ "$hostport" == *:* ]]; then
+            host="${hostport%%:*}"
+            port="${hostport##*:}"
+        fi
+
         if [[ "$stack" == "4" ]]; then
-            # Force local A resolution if proxy host itself is IPv4/hostname
+            if is_valid_ipv4 "$host"; then
+                args+=(-4 -x "$PROXY_LOCAL")
+                curl_q "${args[@]}" "$@" "$url"
+                return $?
+            fi
+            if [[ "$RAW_PROXY" == socks5h://* ]]; then
+                # Pin IPv4 via single-shot local A lookup when local DNS works; fall back to remote
+                # SOCKS5h DNS only when local A resolution is unavailable (never running curl twice).
+                local a4
+                a4=$(resolve_a "$host")
+                if [[ -n "$a4" ]]; then
+                    args+=(-x "$PROXY_LOCAL" --resolve "${host}:${port}:${a4}")
+                else
+                    args+=(-x "$PROXY_REMOTE")
+                fi
+                curl_q "${args[@]}" "$@" "$url"
+                return $?
+            fi
             args+=(-4 -x "$PROXY_LOCAL")
             curl_q "${args[@]}" "$@" "$url"
             return $?
         else
-            # stack == 6 over SOCKS5: extract host & port, resolve AAAA locally, pass --resolve
-            local proto_stripped="${url#*://}"
-            local hostport="${proto_stripped%%/*}"
-            hostport="${hostport%%\?*}"
-            local host="$hostport"
-            local port="443"
-            [[ "$url" == http://* ]] && port="80"
-            if [[ "$hostport" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
-                host="${BASH_REMATCH[1]}"
-                port="${BASH_REMATCH[2]}"
-            elif [[ "$hostport" =~ ^\[([^\]]+)\]$ ]]; then
-                host="${BASH_REMATCH[1]}"
-            elif [[ "$hostport" == *:* ]]; then
-                host="${hostport%%:*}"
-                port="${hostport##*:}"
-            fi
-
             if [[ "$host" == *:* ]]; then
-                # Already an IPv6 literal
                 args+=(-x "$PROXY_REMOTE")
                 curl_q "${args[@]}" "$@" "$url"
                 return $?
@@ -1386,6 +1830,17 @@ curl_s() {
             local aaaa
             aaaa=$(resolve_aaaa "$host")
             if [[ -z "$aaaa" ]]; then
+                if [[ "$RAW_PROXY" == socks5h://* ]]; then
+                    # Only fall back to remote SOCKS5h DNS on stack=6 when local DNS itself is offline;
+                    # if local DNS resolves A for $host (or canary AAAA), $host has no AAAA (IPv4-only)
+                    # and must return 6 (noipv6) instead of leaking an IPv4 connection onto IPv6 results!
+                    if [[ -n "$(resolve_a "$host")" || -n "$(resolve_aaaa "cloudflare.com")" || -n "$(resolve_aaaa "www.google.com")" ]]; then
+                        return 6
+                    fi
+                    args+=(-x "$PROXY_REMOTE")
+                    curl_q "${args[@]}" "$@" "$url"
+                    return $?
+                fi
                 return 6
             fi
             args+=(-x "$PROXY_LOCAL" --resolve "${host}:${port}:[${aaaa}]")
@@ -1393,7 +1848,6 @@ curl_s() {
             return $?
         fi
     else
-        # HTTP/HTTPS proxy: egress family controlled by proxy
         args+=(-x "$PROXY_REMOTE")
         curl_q "${args[@]}" "$@" "$url"
         return $?
@@ -1404,17 +1858,126 @@ is_valid_ipv4() {
     local ip="$1"
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS='.'
+    local -a octets=()
     read -r -a octets <<<"$ip"
+    local o
     for o in "${octets[@]}"; do
-        ((o >= 0 && o <= 255)) || return 1
+        [[ "$o" =~ ^0[0-9]+$ ]] && return 1
+        ((10#$o >= 0 && 10#$o <= 255)) || return 1
     done
     return 0
 }
 
+# Canonicalize IPv4 ("v4:d.d.d.d") or RFC 4291 IPv6 ("v6:<32-hex>"); outputs empty string if invalid
+canon_ip() {
+    local raw="${1:-}"
+    [[ -n "$raw" ]] || return 0
+    LC_ALL=C awk -v S="$raw" '
+    BEGIN {
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", S)
+        sub(/%.*/, "", S)
+        if (S == "") exit
+        if (index(S, ":") == 0) {
+            n = split(S, a, ".")
+            if (n != 4) exit
+            for (i = 1; i <= 4; i++) {
+                if (a[i] !~ /^[0-9]+$/ || (length(a[i]) > 1 && substr(a[i], 1, 1) == "0")) exit
+                v = a[i] + 0
+                if (v < 0 || v > 255) exit
+                a[i] = v
+            }
+            printf "v4:%d.%d.%d.%d", a[1], a[2], a[3], a[4]
+            exit
+        }
+        if (S ~ /:::/ || S ~ /^:[^:]/ || S ~ /[^:]:$/ || S !~ /^[0-9a-fA-F:]+$/) exit
+        tmp = S
+        if (gsub(/::/, "::", tmp) > 1) exit
+        pos = index(S, "::")
+        idx = 0
+        if (pos > 0) {
+            ls = substr(S, 1, pos - 1)
+            rs = substr(S, pos + 2)
+            nl = (ls == "" ? 0 : split(ls, la, ":"))
+            nr = (rs == "" ? 0 : split(rs, ra, ":"))
+            for (i = 1; i <= nl; i++) if (la[i] == "") exit
+            for (i = 1; i <= nr; i++) if (ra[i] == "") exit
+            z = 8 - nl - nr
+            if (z < 1) exit
+            for (i = 1; i <= nl; i++) g[++idx] = la[i]
+            for (i = 1; i <= z; i++)  g[++idx] = "0"
+            for (i = 1; i <= nr; i++) g[++idx] = ra[i]
+        } else {
+            idx = split(S, g, ":")
+            if (idx != 8) exit
+        }
+        hex32 = ""
+        for (i = 1; i <= 8; i++) {
+            h = tolower(g[i])
+            if (h !~ /^[0-9a-f]+$/ || length(h) < 1 || length(h) > 4) exit
+            while (length(h) < 4) h = "0" h
+            hex32 = hex32 h
+        }
+        printf "v6:%s", hex32
+    }'
+}
+
+same_canonical_ip() {
+    local c1 c2
+    c1=$(canon_ip "${1:-}")
+    [[ -n "$c1" ]] || return 1
+    c2=$(canon_ip "${2:-}")
+    [[ -n "$c2" && "$c1" == "$c2" ]]
+}
+
 is_valid_ipv6() {
-    local ip="$1"
+    local ip="${1:-}"
     [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
-    return 0
+    local c
+    c=$(canon_ip "$ip")
+    [[ "$c" == v6:* ]]
+}
+
+# Resolve -i <iface|ip> into family-consistent (status|dev|ip):
+#   status = "none" (USE_NIC unset), "ok" (matched interface/IP for fam), or "mismatch" (-i gave IP of other stack)
+resolve_outbound_binding() {
+    local fam="${1:-4}"
+    if [[ -z "$USE_NIC" ]]; then
+        printf 'none||\n'
+        return 0
+    fi
+    local b_dev="" b_ip=""
+    if is_valid_ipv4 "$USE_NIC"; then
+        if [[ "$fam" != "4" ]]; then
+            printf 'mismatch||\n'
+            return 0
+        fi
+        b_ip="$USE_NIC"
+        if command -v ip >/dev/null 2>&1; then
+            b_dev=$(ip -4 -o addr show 2>/dev/null | awk -v t="$USE_NIC" '{split($4,a,"/"); if (a[1]==t) {print $2; exit}}')
+        fi
+        printf 'ok|%s|%s\n' "$b_dev" "$b_ip"
+        return 0
+    fi
+    if is_valid_ipv6 "$USE_NIC"; then
+        if [[ "$fam" != "6" ]]; then
+            printf 'mismatch||\n'
+            return 0
+        fi
+        b_ip="$USE_NIC"
+        if command -v ip >/dev/null 2>&1; then
+            b_dev=$(ip -6 -o addr show 2>/dev/null | awk -v t="${USE_NIC,,}" '{split(tolower($4),a,"/"); if (a[1]==t) {print $2; exit}}')
+        fi
+        printf 'ok|%s|%s\n' "$b_dev" "$b_ip"
+        return 0
+    fi
+    b_dev="$USE_NIC"
+    if command -v ip >/dev/null 2>&1; then
+        b_ip=$(ip -"${fam}" -o addr show dev "$USE_NIC" scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}')
+        if [[ -z "$b_ip" && "$fam" == "4" ]]; then
+            b_ip=$(ip -4 -o addr show dev "$USE_NIC" 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}')
+        fi
+    fi
+    printf 'ok|%s|%s\n' "$b_dev" "$b_ip"
 }
 
 detect_egress_ips() {
@@ -1423,7 +1986,13 @@ detect_egress_ips() {
     HAS_V4=0
     HAS_V6=0
 
-    if [[ $CHECK_V4 -eq 1 ]]; then
+    local nic_only_v6=0 nic_only_v4=0
+    if [[ -n "$USE_NIC" && -z "$RAW_PROXY" ]]; then
+        is_valid_ipv6 "$USE_NIC" && nic_only_v6=1
+        is_valid_ipv4 "$USE_NIC" && nic_only_v4=1
+    fi
+
+    if [[ $CHECK_V4 -eq 1 && $nic_only_v6 -eq 0 ]]; then
         local -a v4_apis=(
             "https://iplark.com/ipapi/public/ip"
             "https://v4-probe.ipforai.cc/api/ip-profile/echo"
@@ -1435,6 +2004,9 @@ detect_egress_ips() {
         for api in "${v4_apis[@]}"; do
             if [[ -n "$RAW_PROXY" && $PROXY_IS_SOCKS -eq 1 ]]; then
                 resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -4 -x "$PROXY_LOCAL" -fsS --max-time 4 "$api" 2>/dev/null || true)
+                if [[ -z "$resp" && "$RAW_PROXY" == socks5h://* ]]; then
+                    resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
+                fi
             elif [[ -n "$RAW_PROXY" ]]; then
                 resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsS --max-time 4 "$api" 2>/dev/null || true)
             else
@@ -1453,7 +2025,7 @@ detect_egress_ips() {
         done
     fi
 
-    if [[ $CHECK_V6 -eq 1 ]]; then
+    if [[ $CHECK_V6 -eq 1 && $nic_only_v4 -eq 0 ]]; then
         local -a v6_apis=(
             "https://6.iplark.com/ip"
             "https://ipv6.icanhazip.com"
@@ -1491,20 +2063,27 @@ mask_ip() {
     fi
 }
 
-mask_prefix() {
+_mask_single_prefix() {
     local pfx="$1"
-    if [[ -z "$pfx" || $FULL_IP -eq 1 ]]; then
-        printf '%s' "$pfx"
-        return
-    fi
-    local mask_part="" addr_part="$pfx"
+    pfx=$(printf '%s' "$pfx" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    [[ -n "$pfx" ]] || return 0
+    local mask_part="" addr_part="$pfx" raw_plen=""
     if [[ "$pfx" == */* ]]; then
         addr_part="${pfx%%/*}"
-        mask_part="/${pfx#*/}"
+        raw_plen="${pfx#*/}"
     fi
     if [[ "$addr_part" == *:* ]]; then
-        local plen="${pfx#*/}"
-        if [[ "$pfx" == */* && "$plen" =~ ^[0-9]+$ ]] && ((plen <= 32)); then
+        if [[ "$addr_part" =~ ^([0-9A-Fa-f:]+)[[:space:]]*-[[:space:]]*([0-9A-Fa-f:]+)$ ]]; then
+            local v6_l="${BASH_REMATCH[1]}" v6_r="${BASH_REMATCH[2]}"
+            printf '%s - %s' "$(_mask_single_prefix "$v6_l")" "$(_mask_single_prefix "$v6_r")"
+            return
+        fi
+        local plen_num=-1
+        if [[ "$raw_plen" =~ ^0*([0-9]{1,3})$ ]]; then
+            plen_num=$((10#${BASH_REMATCH[1]}))
+            ((plen_num <= 128)) && mask_part="/${plen_num}"
+        fi
+        if [[ -n "$mask_part" ]] && ((plen_num >= 0 && plen_num <= 32)); then
             awk -F: -v m="$mask_part" '{
                 g1 = ($1 != "" ? $1 : "0")
                 g2 = ($2 != "" ? $2 : "0")
@@ -1520,10 +2099,129 @@ mask_prefix() {
     elif [[ "$addr_part" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+\.[0-9]+[[:space:]]*-[[:space:]]*([0-9]+)\.([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
         printf "%s.%s.*.* - %s.%s.*.*" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
     elif [[ "$addr_part" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
-        printf "%s.%s.*.*%s" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$mask_part"
+        local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}"
+        if [[ "$raw_plen" =~ ^0*([0-9]{1,3})$ ]]; then
+            local plen4=$((10#${BASH_REMATCH[1]}))
+            ((plen4 <= 32)) && mask_part="/${plen4}"
+        fi
+        printf "%s.%s.*.*%s" "$o1" "$o2" "$mask_part"
     else
-        printf '%s' "$pfx"
+        mask_inline_ips "$pfx"
     fi
+}
+
+mask_prefix() {
+    local pfx="$1"
+    if [[ -z "$pfx" || $FULL_IP -eq 1 ]]; then
+        printf '%s' "$pfx"
+        return
+    fi
+    if [[ "$pfx" == *,* || "$pfx" == *";"* ]]; then
+        local -a _mp_parts=() _mp_out=()
+        local seg mseg
+        IFS=',;' read -r -a _mp_parts <<<"$pfx"
+        for seg in "${_mp_parts[@]}"; do
+            mseg=$(_mask_single_prefix "$seg")
+            [[ -n "$mseg" ]] && _mp_out+=("$mseg")
+        done
+        local joined="" idx
+        for ((idx = 0; idx < ${#_mp_out[@]}; idx++)); do
+            ((idx > 0)) && joined+=", "
+            joined+="${_mp_out[idx]}"
+        done
+        printf '%s' "$joined"
+        return
+    fi
+    _mask_single_prefix "$pfx"
+}
+
+mask_inline_ips() {
+    local txt="${1:-}"
+    if [[ -z "$txt" || ${FULL_IP:-0} -eq 1 ]]; then
+        printf '%s' "$txt"
+        return
+    fi
+    LC_ALL=C awk '
+    function valid_v6_core(s,   tmp, pos, ls, rs, nl, nr, la, ra, i, z, idx, g, h) {
+        if (s ~ /:::/ || s ~ /^:[^:]/ || s ~ /[^:]:$/ || s !~ /^[0-9A-Fa-f:]+$/) return ""
+        tmp = s
+        if (gsub(/::/, "::", tmp) > 1) return ""
+        pos = index(s, "::")
+        idx = 0
+        if (pos > 0) {
+            ls = substr(s, 1, pos - 1)
+            rs = substr(s, pos + 2)
+            nl = (ls == "" ? 0 : split(ls, la, ":"))
+            nr = (rs == "" ? 0 : split(rs, ra, ":"))
+            for (i = 1; i <= nl; i++) if (la[i] == "") return ""
+            for (i = 1; i <= nr; i++) if (ra[i] == "") return ""
+            z = 8 - nl - nr
+            if (z < 1) return ""
+            for (i = 1; i <= nl; i++) g[++idx] = la[i]
+            for (i = 1; i <= z; i++)  g[++idx] = "0"
+            for (i = 1; i <= nr; i++) g[++idx] = ra[i]
+        } else {
+            idx = split(s, g, ":")
+            if (idx != 8) return ""
+        }
+        for (i = 1; i <= 8; i++) {
+            h = g[i]
+            if (h !~ /^[0-9A-Fa-f]+$/ || length(h) < 1 || length(h) > 4) return ""
+        }
+        return tolower(g[1]) ":" tolower(g[2]) ":*:*:*:*:*:*"
+    }
+    {
+        line = $0
+        out = ""
+        while (match(line, /[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/)) {
+            pre = substr(line, 1, RSTART - 1)
+            tok = substr(line, RSTART, RLENGTH)
+            post = substr(line, RSTART + RLENGTH)
+            split(tok, o, ".")
+            if (o[1]+0 <= 255 && o[2]+0 <= 255 && o[3]+0 <= 255 && o[4]+0 <= 255) {
+                out = out pre o[1] "." o[2] ".*.*"
+            } else {
+                out = out pre tok
+            }
+            line = post
+        }
+        line = out line
+        out = ""
+        while (match(line, /[0-9A-Fa-f:]{2,}/)) {
+            pre = substr(line, 1, RSTART - 1)
+            tok = substr(line, RSTART, RLENGTH)
+            post = substr(line, RSTART + RLENGTH)
+            pch = (length(pre) > 0 ? substr(pre, length(pre), 1) : "")
+            if (tok ~ /^:[^:]/) {
+                pre = pre ":"
+                tok = substr(tok, 2)
+                pch = ":"
+            } else if (pch ~ /[G-Zg-z_]/ && index(tok, ":") > 1 && substr(tok, index(tok, ":"), 2) != "::") {
+                k = index(tok, ":")
+                pre = pre substr(tok, 1, k)
+                tok = substr(tok, k + 1)
+                pch = ":"
+            }
+            nch = (length(post) > 0 ? substr(post, 1, 1) : "")
+            if (tok ~ /[^:]:$/) {
+                post = ":" post
+                tok = substr(tok, 1, length(tok) - 1)
+                nch = ":"
+            } else if (nch ~ /[G-Zg-z_]/ && match(tok, /[^:]:[0-9A-Fa-f]+$/)) {
+                k = RSTART + 1
+                post = substr(tok, k) post
+                tok = substr(tok, 1, RSTART)
+                nch = ":"
+            }
+            masked = ""
+            if (index(tok, ":") > 0 && pch !~ /[A-Za-z0-9_]/ && nch !~ /[A-Za-z0-9_]/) {
+                masked = valid_v6_core(tok)
+            }
+            out = out pre (masked != "" ? masked : tok)
+            line = post
+        }
+        printf "%s%s", (NR > 1 ? "\n" : ""), out line
+    }' <<<"$txt"
 }
 
 # ----------------------------- Dependencies -----------------------------------
@@ -1534,13 +2232,11 @@ ensure_dependencies() {
     command -v jq >/dev/null 2>&1 || missing+=("jq")
     command -v dig >/dev/null 2>&1 || missing+=("dnsutils")
     command -v openssl >/dev/null 2>&1 || missing+=("openssl")
-    command -v nc >/dev/null 2>&1 || missing+=("netcat")
 
     if ((${#missing[@]} == 0)); then
         return 0
     fi
 
-    # Only curl and jq are strictly fatal; dig/nc/openssl have fallbacks unless -y is given
     if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ $MODE_YES_DEP -eq 0 ]]; then
         return 0
     fi
@@ -1561,19 +2257,18 @@ ensure_dependencies() {
     if [[ -f /etc/os-release ]]; then
         # shellcheck disable=SC1091
         . /etc/os-release
-        case "$ID" in
+        case "${ID:-}" in
             ubuntu|debian|linuxmint)
-                $sudo_cmd apt-get update -qq && $sudo_cmd apt-get install -y -qq curl jq dnsutils netcat-openbsd openssl ;;
+                $sudo_cmd apt-get update -qq && $sudo_cmd apt-get install -y -qq curl jq dnsutils openssl ;;
             centos|rhel|rocky|almalinux|fedora)
-                $sudo_cmd dnf install -y curl jq bind-utils nmap-ncat openssl 2>/dev/null || \
-                $sudo_cmd yum install -y curl jq bind-utils nmap-ncat openssl ;;
+                $sudo_cmd dnf install -y curl jq bind-utils openssl 2>/dev/null ||                 $sudo_cmd yum install -y curl jq bind-utils openssl ;;
             alpine)
-                $sudo_cmd apk add --no-cache curl jq bind-tools netcat-openbsd openssl ;;
+                $sudo_cmd apk add --no-cache curl jq bind-tools openssl ;;
             arch|manjaro)
-                $sudo_cmd pacman -Sy --noconfirm curl jq bind gnu-netcat openssl ;;
+                $sudo_cmd pacman -Sy --noconfirm curl jq bind openssl ;;
         esac
     elif [[ "$(uname)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
-        brew install curl jq bind netcat openssl
+        brew install curl jq bind openssl
     fi
 
     if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
@@ -1582,30 +2277,650 @@ ensure_dependencies() {
     fi
 }
 
+svg_output_target_path() {
+    local suffix="${1#ip_}"
+    if [[ $HAS_V4 -eq 1 && $CHECK_V4 -eq 1 && $HAS_V6 -eq 1 && $HAS_V6 -eq 1 ]]; then
+        local svg_ext="${OUTPUT_FILE##*.}"
+        local svg_base="${OUTPUT_FILE%.*}"
+        printf '%s_%s.%s\n' "$svg_base" "$suffix" "$svg_ext"
+    else
+        printf '%s\n' "$OUTPUT_FILE"
+    fi
+}
+
+render_report_svg() {
+    local win_title="$1" out_svg="$2" excl="${3:-0}"
+    if ((excl == 1)); then
+        if [[ -e "$out_svg" || -L "$out_svg" ]] || ! ( set -o noclobber; render_report_svg "$win_title" "$out_svg" 0 ) 2>/dev/null; then
+            echo -e "${Font_Red}${Font_B}${L[err_out_exists]}${Font_Suffix}" >&2
+            return 10
+        fi
+        return 0
+    fi
+    LC_ALL=C awk -v TITLE="$win_title" '
+    BEGIN {
+        for (i = 1; i < 256; i++) {
+            ord[sprintf("%c", i)] = i
+        }
+        CELL_W = 8.4
+        ROW_H = 22
+        PAD_X = 24
+        PAD_TOP = 50
+        PAD_BOT = 20
+        OUTER_M = 12
+        MAX_COLS = 72
+        HLINE_CH = sprintf("%c%c%c", 226, 148, 128)
+        FF = "ui-monospace, JetBrains Mono, Fira Code, Cascadia Mono, SF Mono, Menlo, Consolas, Liberation Mono, PingFang SC, Hiragino Sans GB, Microsoft YaHei, Noto Sans CJK SC, monospace"
+        n_lines = 0
+        clip_id = 0
+    }
+    function xml_esc(s,   i, n, b, r, ch) {
+        r = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            ch = substr(s, i, 1)
+            b = ord[ch] + 0
+            if ((b < 32 && b != 9 && b != 10 && b != 13) || b == 127) continue
+            if (ch == "&") r = r "&amp;"
+            else if (ch == "<") r = r "&lt;"
+            else if (ch == ">") r = r "&gt;"
+            else if (ch == "\"") r = r "&quot;"
+            else r = r ch
+        }
+        return r
+    }
+    function char_step(s, idx, slen,   b1, b2, b3, b4) {
+        STEP_BAD = 0
+        b1 = ord[substr(s, idx, 1)] + 0
+        if (b1 < 32 || b1 == 127) { STEP_LEN = 1; STEP_W = (b1 == 9 ? 1 : 0); STEP_BAD = (b1 != 9); return }
+        if (b1 < 128) { STEP_LEN = 1; STEP_W = 1; return }
+        if (b1 >= 194 && b1 < 224) {
+            if (idx + 1 > slen) { STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return }
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            if (b2 < 128 || b2 >= 192) { STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return }
+            STEP_LEN = 2
+            STEP_W = (b1 == 204 || (b1 == 205 && b2 < 176)) ? 0 : 1
+            return
+        }
+        if (b1 >= 224 && b1 < 240) {
+            if (idx + 2 > slen) { STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return }
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            b3 = ord[substr(s, idx + 2, 1)] + 0
+            if (b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192 || (b1 == 224 && b2 < 160) || (b1 == 237 && b2 >= 160)) {
+                STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return
+            }
+            STEP_LEN = 3
+            if ((b1 == 226 && b2 == 128 && b3 >= 139 && b3 <= 143) ||
+                (b1 == 239 && b2 == 184 && b3 <= 143) ||
+                (b1 == 239 && b2 == 187 && b3 == 191)) { STEP_W = 0; return }
+            if ((b1 == 225 && (b2 == 132 || (b2 == 133 && b3 <= 159))) ||
+                (b1 == 226 && b2 >= 186) ||
+                (b1 >= 227 && b1 <= 233) ||
+                (b1 == 234 && (b2 <= 147 || b2 >= 176)) ||
+                (b1 >= 235 && b1 <= 236) ||
+                (b1 == 237 && b2 <= 158) ||
+                (b1 == 239 && ((b2 >= 164 && b2 <= 171) ||
+                               (b2 == 184 && b3 >= 144) ||
+                               (b2 == 185 && b3 <= 175) ||
+                               (b2 == 188 && b3 >= 129) ||
+                               (b2 == 189 && b3 <= 160) ||
+                               (b2 == 191 && b3 >= 160 && b3 <= 166)))) {
+                STEP_W = 2; return
+            }
+            STEP_W = 1; return
+        }
+        if (b1 >= 240 && b1 <= 244) {
+            if (idx + 3 > slen) { STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return }
+            b2 = ord[substr(s, idx + 1, 1)] + 0
+            b3 = ord[substr(s, idx + 2, 1)] + 0
+            b4 = ord[substr(s, idx + 3, 1)] + 0
+            if (b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192 || b4 < 128 || b4 >= 192 ||
+                (b1 == 240 && b2 < 144) || (b1 == 244 && b2 >= 144)) {
+                STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1; return
+            }
+            STEP_LEN = 4
+            STEP_W = 2; return
+        }
+        STEP_LEN = 1; STEP_W = 1; STEP_BAD = 1
+    }
+    function line_cols(s,   slen, idx, col, b1, j, ch) {
+        slen = length(s)
+        idx = 1; col = 0
+        while (idx <= slen) {
+            b1 = ord[substr(s, idx, 1)] + 0
+            if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
+                j = idx + 2
+                while (j <= slen) {
+                    ch = substr(s, j, 1)
+                    if ((ch >= "0" && ch <= "9") || ch == ";") j++
+                    else break
+                }
+                idx = j + 1
+                continue
+            }
+            char_step(s, idx, slen)
+            col += STEP_W
+            idx += STEP_LEN
+        }
+        return col
+    }
+    {
+        line = $0
+        gsub(/\r$/, "", line)
+        lines[++n_lines] = line
+    }
+    END {
+        while (n_lines > 0 && lines[n_lines] ~ /^[[:space:]]*$/) {
+            n_lines--
+        }
+        eff_cols = MAX_COLS
+        for (ln = 1; ln <= n_lines; ln++) {
+            lc = line_cols(lines[ln])
+            if (lc > eff_cols) eff_cols = lc
+        }
+        card_w = int(PAD_X * 2 + eff_cols * CELL_W + 0.5)
+        card_h = PAD_TOP + n_lines * ROW_H + PAD_BOT
+        svg_w = card_w + OUTER_M * 2
+        svg_h = card_h + OUTER_M * 2
+
+        printf "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", svg_w, svg_h, svg_w, svg_h
+        printf "<rect width=\"%d\" height=\"%d\" fill=\"#0b0f19\"/>\n", svg_w, svg_h
+        printf "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"10\" ry=\"10\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>\n", OUTER_M, OUTER_M, card_w, card_h
+        printf "<path d=\"M %d %d Q %d %d %d %d L %d %d Q %d %d %d %d L %d %d L %d %d Z\" fill=\"#182235\"/>\n", \
+            OUTER_M, OUTER_M + 10, OUTER_M, OUTER_M, OUTER_M + 10, OUTER_M, \
+            OUTER_M + card_w - 10, OUTER_M, OUTER_M + card_w, OUTER_M, OUTER_M + card_w, OUTER_M + 10, \
+            OUTER_M + card_w, OUTER_M + 34, OUTER_M, OUTER_M + 34
+        printf "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#1f2937\" stroke-width=\"1\"/>\n", OUTER_M, OUTER_M + 34, OUTER_M + card_w, OUTER_M + 34
+        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#ff5f56\"/>\n", OUTER_M + 20, OUTER_M + 17
+        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#ffbd2e\"/>\n", OUTER_M + 38, OUTER_M + 17
+        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#27c93f\"/>\n", OUTER_M + 56, OUTER_M + 17
+        if (TITLE != "") {
+            printf "<text x=\"%.1f\" y=\"%d\" font-family=\"%s\" font-size=\"12\" fill=\"#94a3b8\" text-anchor=\"middle\">%s</text>\n", \
+                OUTER_M + card_w / 2.0, OUTER_M + 21, FF, xml_esc(TITLE)
+        }
+
+        base_x = OUTER_M + PAD_X
+        hdr_end = 0
+        if (n_lines >= 4 && lines[1] ~ /^#+$/) {
+            for (hln = 2; hln <= 8 && hln <= n_lines; hln++) {
+                if (lines[hln] ~ /^#+$/) { hdr_end = hln; break }
+            }
+        }
+        if (hdr_end > 2) {
+            hy = OUTER_M + PAD_TOP + 12.0
+            hh = (hdr_end - 1) * ROW_H - 1.5
+            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"7\" ry=\"7\" fill=\"#162033\" stroke=\"#26354d\" stroke-width=\"1\"/>\n", \
+                base_x - 8.0, hy, eff_cols * CELL_W + 16.0, hh
+        }
+
+        for (ln = 1; ln <= n_lines; ln++) {
+            if (hdr_end > 2 && (ln == 1 || ln == hdr_end)) continue
+            s = lines[ln]
+            row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
+            if (s ~ /^=+$/) {
+                printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#26354d\" stroke-width=\"1.2\"/>\n", \
+                    base_x, row_y + 10.5, base_x + eff_cols * CELL_W, row_y + 10.5
+                continue
+            }
+            slen = length(s)
+            n_ch = 0
+            col = 0
+            fg = ""; bg = ""; bold = 0; dim = 0; italic = 0
+
+            idx = 1
+            while (idx <= slen) {
+                b1 = ord[substr(s, idx, 1)]
+                if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
+                    j = idx + 2
+                    seq = ""
+                    while (j <= slen) {
+                        ch = substr(s, j, 1)
+                        if ((ch >= "0" && ch <= "9") || ch == ";") {
+                            seq = seq ch
+                            j++
+                        } else {
+                            break
+                        }
+                    }
+                    end_c = (j <= slen ? substr(s, j, 1) : "")
+                    if (end_c == "m") {
+                        if (seq == "" || seq == "0") {
+                            fg = ""; bg = ""; bold = 0; dim = 0; italic = 0
+                        } else {
+                            np = split(seq, parts, ";")
+                            for (p = 1; p <= np; p++) {
+                                code = parts[p] + 0
+                                if (code == 0) { fg = ""; bg = ""; bold = 0; dim = 0; italic = 0 }
+                                else if (code == 1) bold = 1
+                                else if (code == 2) dim = 1
+                                else if (code == 3) italic = 1
+                                else if (code == 31) fg = "#f87171"
+                                else if (code == 32) fg = "#34d399"
+                                else if (code == 33) fg = "#fbbf24"
+                                else if (code == 34) fg = "#60a5fa"
+                                else if (code == 35) fg = "#c084fc"
+                                else if (code == 36) fg = "#38bdf8"
+                                else if (code == 37) fg = "#f8fafc"
+                                else if (code == 41) bg = "#dc2626"
+                                else if (code == 42) bg = "#059669"
+                                else if (code == 43) bg = "#d97706"
+                                else if (code == 44) bg = "#2563eb"
+                                else if (code == 45) bg = "#7c3aed"
+                                else if (code == 46) bg = "#0284c7"
+                            }
+                        }
+                    }
+                    idx = j + 1
+                    continue
+                }
+
+                char_step(s, idx, slen)
+                blen = STEP_LEN
+                cw = STEP_W
+                if (STEP_BAD && cw == 0) {
+                    idx += blen
+                    continue
+                }
+
+                n_ch++
+                c_ch[n_ch] = STEP_BAD ? "?" : substr(s, idx, blen)
+                c_col[n_ch] = col
+                c_w[n_ch] = cw
+                c_fg[n_ch] = fg
+                c_bg[n_ch] = bg
+                c_b[n_ch] = bold
+                c_d[n_ch] = dim
+                c_i[n_ch] = italic
+                col += cw
+                idx += blen
+            }
+
+            row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
+            text_y = row_y + 15.5
+
+            if (hdr_end > 2 && ln > 1 && ln < hdr_end) {
+                h1 = 1
+                while (h1 <= n_ch && c_ch[h1] == " ") h1++
+                h2 = n_ch
+                while (h2 >= h1 && c_ch[h2] == " ") h2--
+                if (h1 <= h2) {
+                    printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" text-anchor=\"middle\" xml:space=\"preserve\">", \
+                        OUTER_M + card_w / 2.0, text_y, FF
+                    hk = h1
+                    while (hk <= h2) {
+                        hfg = (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0")
+                        hb = c_b[hk]
+                        htok = ""
+                        while (hk <= h2 && (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0") == hfg && c_b[hk] == hb) {
+                            htok = htok c_ch[hk]
+                            hk++
+                        }
+                        hw_attr = (hb ? " font-weight=\"700\"" : "")
+                        printf "<tspan fill=\"%s\"%s>%s</tspan>", hfg, hw_attr, xml_esc(htok)
+                    }
+                    printf "</text>\n"
+                }
+                continue
+            }
+
+            k = 1
+            while (k <= n_ch) {
+                if (c_bg[k] == "") { k++; continue }
+                sa = k
+                n_segs = 0
+                while (k <= n_ch && c_bg[k] != "") {
+                    cur_bg = c_bg[k]
+                    n_segs++
+                    seg_a[n_segs] = k
+                    seg_bg[n_segs] = cur_bg
+                    while (k <= n_ch && c_bg[k] == cur_bg) k++
+                    seg_b[n_segs] = k - 1
+                }
+                sb = k - 1
+                is_bar = (n_segs > 1 || c_ch[sb] == "|")
+
+                if (is_bar) {
+                    bar_x = base_x + c_col[sa] * CELL_W
+                    bar_w = (c_col[sb] + c_w[sb] - c_col[sa]) * CELL_W
+                    if (n_segs == 1) {
+                        printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" rx=\"3.0\" ry=\"3.0\" fill=\"%s\"/>\n", \
+                            bar_x, row_y + 2.5, bar_w, seg_bg[1]
+                    } else {
+                        clip_id++
+                        printf "<clipPath id=\"bclip%d\"><rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" rx=\"3.0\" ry=\"3.0\"/></clipPath>\n", \
+                            clip_id, bar_x, row_y + 2.5, bar_w
+                        printf "<g clip-path=\"url(#bclip%d)\">\n", clip_id
+                        for (sg = 1; sg <= n_segs; sg++) {
+                            rx_x = base_x + c_col[seg_a[sg]] * CELL_W
+                            rx_w = (c_col[seg_b[sg]] + c_w[seg_b[sg]] - c_col[seg_a[sg]]) * CELL_W
+                            if (sg < n_segs) rx_w += 0.4
+                            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" fill=\"%s\"/>\n", \
+                                rx_x, row_y + 2.5, rx_w, seg_bg[sg]
+                        }
+                        printf "</g>\n"
+                    }
+                    t = sa
+                    while (t <= sb) {
+                        if (c_ch[t] == " ") { t++; continue }
+                        ts = t
+                        tok = ""
+                        while (t <= sb && c_ch[t] != " ") {
+                            tok = tok c_ch[t]
+                            t++
+                        }
+                        te = t - 1
+                        tfg = (c_fg[ts] != "" ? c_fg[ts] : "#f8fafc")
+                        w_attr = (c_b[ts] ? " font-weight=\"700\"" : "")
+                        i_attr = (c_i[ts] ? " font-style=\"italic\"" : "")
+                        if (c_ch[te] == "|") {
+                            tx = base_x + (c_col[te] + c_w[te]) * CELL_W - 1.0
+                            anc = " text-anchor=\"end\""
+                        } else if (ts == sa) {
+                            tx = base_x + c_col[ts] * CELL_W + 2.0
+                            anc = ""
+                        } else if (te == sb) {
+                            tx = base_x + (c_col[te] + c_w[te]) * CELL_W - 2.0
+                            anc = " text-anchor=\"end\""
+                        } else {
+                            tx = base_x + (c_col[ts] + c_col[te] + c_w[te]) / 2.0 * CELL_W
+                            anc = " text-anchor=\"middle\""
+                        }
+                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\"%s%s fill=\"%s\"%s>%s</text>\n", \
+                            tx, text_y, FF, w_attr, i_attr, tfg, anc, xml_esc(tok)
+                    }
+                } else {
+                    rx_x = base_x + c_col[sa] * CELL_W
+                    rx_w = (c_col[sb] + c_w[sb] - c_col[sa]) * CELL_W
+                    printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" rx=\"3.5\" ry=\"3.5\" fill=\"%s\"/>\n", \
+                        rx_x, row_y + 2.5, rx_w, seg_bg[1]
+                    t1 = sa
+                    while (t1 <= sb && c_ch[t1] == " ") t1++
+                    t2 = sb
+                    while (t2 >= t1 && c_ch[t2] == " ") t2--
+                    if (t1 <= t2) {
+                        tok = ""
+                        for (t = t1; t <= t2; t++) tok = tok c_ch[t]
+                        tfg = (c_fg[t1] != "" ? c_fg[t1] : "#f8fafc")
+                        i_attr = (c_i[t1] ? " font-style=\"italic\"" : "")
+                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-weight=\"700\"%s fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
+                            rx_x + rx_w / 2.0, text_y, FF, i_attr, tfg, xml_esc(tok)
+                    }
+                }
+            }
+
+            first_ic = 0
+            for (q = 1; q <= n_ch; q++) {
+                if (c_bg[q] == "" && c_i[q] == 1) { first_ic = q; break }
+            }
+            if (first_ic > 0) {
+                ic_col = c_col[first_ic]
+                ic_fg = (c_fg[first_ic] != "" ? c_fg[first_ic] : "#38bdf8")
+                if (ic_col == 9 || ic_col == 11) {
+                    stride = (ic_col == 9 ? 9 : 10)
+                    cw_box = (ic_col == 9 ? 8 : 10)
+                    max_m = (ic_col == 9 ? 6 : 5)
+                    for (m = 0; m <= max_m; m++) {
+                        cs = ic_col + stride * m
+                        ce = cs + cw_box
+                        q1 = 0; q2 = 0
+                        for (q = first_ic; q <= n_ch; q++) {
+                            if (c_bg[q] == "" && c_i[q] == 1 && c_col[q] >= cs && c_col[q] < ce && c_ch[q] != " ") {
+                                if (q1 == 0) q1 = q
+                                q2 = q
+                            }
+                        }
+                        if (q1 > 0) {
+                            tok = ""
+                            for (q = q1; q <= q2; q++) tok = tok c_ch[q]
+                            printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-style=\"italic\" fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
+                                base_x + (cs + cw_box / 2.0) * CELL_W, text_y, FF, ic_fg, xml_esc(tok)
+                        }
+                    }
+                } else {
+                    q = first_ic
+                    while (q <= n_ch) {
+                        if (c_bg[q] != "" || c_i[q] == 0 || c_ch[q] == " ") { q++; continue }
+                        qs = q; tok = ""
+                        while (q <= n_ch && c_bg[q] == "" && c_i[q] == 1 && c_ch[q] != " ") {
+                            tok = tok c_ch[q]; q++
+                        }
+                        qe = q - 1
+                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-style=\"italic\" fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
+                            base_x + (c_col[qs] + c_col[qe] + c_w[qe]) / 2.0 * CELL_W, text_y, FF, ic_fg, xml_esc(tok)
+                    }
+                }
+            }
+
+            has_hl_arrow = 0
+            for (q = 1; q < n_ch; q++) {
+                if (c_col[q] >= 16 && c_ch[q] == "-" && c_ch[q + 1] == ">" && c_fg[q] == "#fbbf24") {
+                    has_hl_arrow = 1
+                    break
+                }
+            }
+
+            k = 1
+            while (k <= n_ch) {
+                if (c_bg[k] != "" || c_i[k] != 0 || c_ch[k] == " ") { k++; continue }
+                if (has_hl_arrow && c_col[k] >= 16) {
+                    sc = c_col[k]
+                    printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" xml:space=\"preserve\">", \
+                        base_x + sc * CELL_W, text_y, FF
+                    while (k <= n_ch && c_bg[k] == "" && c_i[k] == 0) {
+                        if (c_ch[k] == " " && (k + 1 > n_ch || c_ch[k + 1] == " ")) break
+                        sfg = (c_d[k] ? "#64748b" : (c_fg[k] != "" ? c_fg[k] : "#e2e8f0"))
+                        sb_fl = c_b[k]
+                        sd_fl = c_d[k]
+                        stok = ""
+                        while (k <= n_ch && c_bg[k] == "" && c_i[k] == 0) {
+                            if (c_ch[k] == " " && (k + 1 > n_ch || c_ch[k + 1] == " ")) break
+                            nfg = (c_d[k] ? "#64748b" : (c_fg[k] != "" ? c_fg[k] : "#e2e8f0"))
+                            if (c_ch[k] != " " && (nfg != sfg || c_b[k] != sb_fl || c_d[k] != sd_fl)) break
+                            stok = stok c_ch[k]
+                            k++
+                        }
+                        sw_attr = (sb_fl ? " font-weight=\"700\"" : "")
+                        printf "<tspan fill=\"%s\"%s>%s</tspan>", sfg, sw_attr, xml_esc(stok)
+                    }
+                    printf "</text>\n"
+                    continue
+                }
+                ts = k
+                orig_fg = c_fg[k]
+                tb = c_b[k]; td = c_d[k]
+                tok = ""
+                te = k
+                while (k <= n_ch && c_bg[k] == "" && c_i[k] == 0 && c_fg[k] == orig_fg && c_b[k] == tb && c_d[k] == td) {
+                    if (c_ch[k] == " ") {
+                        if (k + 1 <= n_ch && c_ch[k + 1] != " " && c_bg[k + 1] == "" && c_i[k + 1] == 0 && c_fg[k + 1] == orig_fg && c_b[k + 1] == tb && c_d[k + 1] == td) {
+                            tok = tok " "
+                            k++
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    tok = tok c_ch[k]
+                    te = k
+                    k++
+                }
+                sc = c_col[ts]
+                ec = c_col[te] + c_w[te]
+                tmp_hl = tok
+                gsub(HLINE_CH, "", tmp_hl)
+                if (length(tok) >= 6 && tmp_hl == "") {
+                    lx1 = base_x + sc * CELL_W + (sc > 9 ? -10.0 : 2.0)
+                    printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"1.2\"/>\n", \
+                        lx1, row_y + 10.5, base_x + ec * CELL_W, row_y + 10.5, (sc == 9 ? "#1f2937" : "#28374e")
+                    continue
+                }
+                if (tok ~ /^#+$/ || tok ~ /^=+$/) {
+                    tfg = "#475569"
+                } else if (td) {
+                    tfg = "#64748b"
+                } else if (orig_fg != "") {
+                    tfg = orig_fg
+                } else {
+                    tfg = "#e2e8f0"
+                }
+                w_attr = (tb ? " font-weight=\"700\"" : "")
+                is_cell_tok = (tok == "是" || tok == "否" || tok == "无" || tok == "Yes" || tok == "No" || tok == "N/A" || tok == "-" ||
+                               (tok ~ /^\[[A-Z0-9]{2,3}\]$/ && ts >= 3 && c_ch[ts - 1] == " " && c_ch[ts - 2] == " "))
+                if (is_cell_tok) {
+                    tx = base_x + (sc + ec) / 2.0 * CELL_W
+                    anc = " text-anchor=\"middle\""
+                } else {
+                    tx = base_x + sc * CELL_W
+                    anc = ""
+                }
+                printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\"%s fill=\"%s\"%s>%s</text>\n", \
+                    tx, text_y, FF, w_attr, tfg, anc, xml_esc(tok)
+            }
+        }
+        printf "</svg>\n"
+    }' >"$out_svg"
+}
+
+upload_report_image() {
+    local svg_path="$1"
+    [[ -s "$svg_path" ]] || { rm -f "$svg_path"; return 0; }
+
+    local png_path="${svg_path%.svg}.png"
+    local pv_api="https://api.pixelvault.dev/v1/images"
+    local fi_api="https://freeimage.host/api/1/upload?key=6d207e02198a847aa98d0a2a901485a5"
+    local bee_api="https://beeimg.com/api/upload/file/json/"
+    local pomf_api="https://pomf2.lain.la/upload.php"
+    local -a net_args=()
+    if [[ -n "$RAW_PROXY" ]]; then
+        [[ -n "$USE_NIC" ]] && net_args+=(--interface "$USE_NIC")
+        net_args+=(-x "$PROXY_REMOTE")
+    elif [[ -n "$USE_NIC" ]]; then
+        net_args=(--noproxy '*' --interface "$USE_NIC")
+    fi
+
+    _img_curl() {
+        curl -q -A "$UA_CHROME" "${net_args[@]}" "$@" 2>/dev/null || true
+    }
+
+    local pv_resp pv_id="" pv_url="" pv_del=""
+    pv_resp=$(_img_curl -fsS --max-time 18 -F "file=@${svg_path};type=image/svg+xml" "$pv_api")
+    if [[ -n "$pv_resp" ]]; then
+        pv_id=$(jq -r '.data.id // empty' <<<"$pv_resp" 2>/dev/null || true)
+        pv_url=$(jq -r '.data.url // empty' <<<"$pv_resp" 2>/dev/null || true)
+        pv_del=$(jq -r '.data.delete_token // empty' <<<"$pv_resp" 2>/dev/null || true)
+    fi
+
+    local png_ok=0
+    if [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then
+        local enc_url wsrv_url png_hdr=""
+        enc_url=$(jq -rn --arg u "$pv_url" '$u|@uri' 2>/dev/null || true)
+        wsrv_url="https://wsrv.nl/?url=${enc_url}&output=png"
+        curl -q -A "$UA_CHROME" "${net_args[@]}" -fsS --max-time 22 "$wsrv_url" -o "$png_path" 2>/dev/null || true
+        if [[ -s "$png_path" ]]; then
+            png_hdr=$(od -An -N4 -tx1 "$png_path" 2>/dev/null | tr -d ' \n' || true)
+            [[ "$png_hdr" == "89504e47" ]] && png_ok=1
+        fi
+    fi
+
+    local img_url=""
+    if [[ $png_ok -eq 1 ]]; then
+        local resp cand=""
+        resp=$(_img_curl -fsS --max-time 22 -F "source=@${png_path};type=image/png" "$fi_api")
+        if [[ -n "$resp" ]]; then
+            cand=$(jq -r 'if .status_code == 200 then (.image.url // empty) else empty end' <<<"$resp" 2>/dev/null || true)
+            [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
+        fi
+
+        if [[ -z "$img_url" ]]; then
+            resp=$(_img_curl -fsS --max-time 22 -F "file=@${png_path};type=image/png" "$bee_api")
+            if [[ -n "$resp" ]]; then
+                cand=$(jq -r '.files.url // empty' <<<"$resp" 2>/dev/null || true)
+                [[ "$cand" == //* ]] && cand="https:${cand}"
+                [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
+            fi
+        fi
+
+        if [[ -z "$img_url" ]]; then
+            resp=$(_img_curl -fsS --max-time 22 -F "files[]=@${png_path};type=image/png" "$pomf_api")
+            if [[ -n "$resp" ]]; then
+                cand=$(jq -r 'if .success == true then (.files[0].url // empty) else empty end' <<<"$resp" 2>/dev/null || true)
+                [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
+            fi
+        fi
+    fi
+
+    if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
+        if [[ -n "$pv_id" && -n "$pv_del" ]]; then
+            curl -q -A "$UA_CHROME" "${net_args[@]}" -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
+                "${pv_api}/${pv_id}" >/dev/null 2>&1 || true
+        fi
+    elif [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then
+        img_url="$pv_url"
+    fi
+
+    rm -f "$svg_path" "$png_path"
+    if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
+        printf '%s' "$img_url"
+    fi
+}
+
 # ----------------------------- DNS Unlock Method Check ------------------------
 check_dns_unlock_method() {
-    local domain="$1"
+    local domain="$1" stack="${2:-4}"
     if [[ -n "$RAW_PROXY" ]] || ! command -v dig >/dev/null 2>&1; then
-        echo "native"
+        printf ''
         return
     fi
+    local qtype="A" ip_re='^[0-9]+\.'
+    if [[ "$stack" == "6" ]]; then
+        qtype="AAAA"
+        ip_re='^[0-9a-fA-F:]+:[0-9a-fA-F:]+$'
+    fi
     local sub="test${RANDOM}${RANDOM}.${domain}"
-    local rand_ans
-    rand_ans=$(dig +short +time=1 +tries=1 "$sub" A 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1)
-    if [[ -n "$rand_ans" ]]; then
+    local rand_raw rand_ok=0 rand_ans=""
+    rand_raw=$(dig +noall +comments +answer +time=1 +tries=1 "$sub" "$qtype" 2>/dev/null || true)
+    if [[ "$rand_raw" =~ status:[[:space:]]*(NXDOMAIN|NOERROR) ]]; then
+        rand_ok=1
+        rand_ans=$(printf '%s\n' "$rand_raw" | awk -v qt="$qtype" 'NF>=5 && $(NF-2)=="IN" && $(NF-1)==qt {print $NF; exit}')
+    fi
+    if [[ -n "$rand_ans" && "$rand_ans" =~ $ip_re ]]; then
         # Exclude domains with official authoritative wildcard DNS (e.g. *.www.reddit.com -> Fastly)
-        local pub_rand
-        pub_rand=$(dig +short +time=1 +tries=1 @1.1.1.1 "$sub" A 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1)
-        [[ -z "$pub_rand" ]] && pub_rand=$(dig +short +time=1 +tries=1 @8.8.8.8 "$sub" A 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1)
-        if [[ -z "$pub_rand" ]]; then
+        # Check ALL reachable public baseline resolvers and only report "dns" when >=1 answered and NONE returned a record.
+        local -a pub_ns=("1.1.1.1" "8.8.8.8")
+        if [[ "$stack" == "6" || ( ${HAS_V4:-1} -eq 0 && ${HAS_V6:-0} -eq 1 ) ]]; then
+            pub_ns=("2606:4700:4700::1111" "2001:4860:4860::8888")
+        fi
+        local ns pub_out pub_ok=0 pub_has_rec=0
+        for ns in "${pub_ns[@]}"; do
+            pub_out=$(dig +noall +comments +answer +time=1 +tries=1 "@${ns}" "$sub" "$qtype" 2>/dev/null || true)
+            if [[ "$pub_out" =~ status:[[:space:]]*(NXDOMAIN|NOERROR) ]]; then
+                ((++pub_ok))
+                if printf '%s\n' "$pub_out" | awk -v qt="$qtype" 'NF>=5 && $(NF-2)=="IN" && $(NF-1)==qt {found=1} END{exit !found}'; then
+                    pub_has_rec=1
+                    break
+                fi
+            fi
+        done
+        if ((pub_ok >= 1 && pub_has_rec == 0)); then
             echo "dns"
             return
         fi
     fi
-    local ip_ans
-    ip_ans=$(dig +short +time=1 +tries=1 "$domain" A 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1)
-    if [[ "$ip_ans" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|198\.1[89]\.) ]]; then
+    local dom_raw dom_ok=0 ip_ans=""
+    dom_raw=$(dig +noall +comments +answer +time=1 +tries=1 "$domain" "$qtype" 2>/dev/null || true)
+    if [[ "$dom_raw" =~ status:[[:space:]]*(NXDOMAIN|NOERROR) ]]; then
+        dom_ok=1
+        ip_ans=$(printf '%s\n' "$dom_raw" | awk -v qt="$qtype" 'NF>=5 && $(NF-2)=="IN" && $(NF-1)==qt {print $NF; exit}')
+    fi
+    if [[ "$qtype" == "A" && "$ip_ans" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|198\.1[89]\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
         echo "dns"
+        return
+    elif [[ "$qtype" == "AAAA" && "${ip_ans,,}" =~ ^(fc|fd|fe[89ab]|64:ff9b:) ]]; then
+        echo "dns"
+        return
+    fi
+    if ((rand_ok == 0 && dom_ok == 0)); then
+        printf ''
         return
     fi
     echo "native"
@@ -1625,8 +2940,8 @@ probe_db_ippure() {
     fi
     local r_ip asn org cc country region city tz lat lon post score is_res
     r_ip=$(jq -r '.ip // empty' <<<"$resp")
-    # Ensure response matches target IP
-    [[ -n "$r_ip" && "${r_ip,,}" != "${ip,,}" ]] && return 0
+    # Ensure response canonically matches target IP (handles compressed vs uncompressed IPv6)
+    same_canonical_ip "$r_ip" "$ip" || return 0
     asn=$(jq -r '.asn // empty' <<<"$resp")
     org=$(jq -r '.asOrganization // empty' <<<"$resp")
     cc=$(jq -r '.countryCode // empty' <<<"$resp")
@@ -1677,16 +2992,22 @@ probe_db_ipforai() {
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
     fi
+    local r_ip
+    r_ip=$(jq -r '.ip // empty' <<<"$resp")
+    same_canonical_ip "$r_ip" "$ip" || return 0
 
     jq -r '
         def s(x): if x == null then "" else (x|tostring|gsub("[\r\n]"; " ")) end;
-        "asn=" + s(.asn.asn),
-        "org=" + s(.asn.asName),
-        "as_org=" + s(.asMetadata.description // .ownershipProfile.asnEntity.name // .asn.asName // .peeringdbMetadata.name),
+        (if (.asn | type) == "object" then .asn.asn else .asn end) as $asn_v |
+        (if (.asn | type) == "object" then .asn.asName else null end) as $asn_nm |
+        "asn=" + s($asn_v),
+        "org=" + s($asn_nm),
+        "as_org=" + s(.asMetadata.description // .ownershipProfile.asnEntity.name // $asn_nm // .peeringdbMetadata.name),
         "rdap_org=" + (s(.rdapProfile.orgName) | sub("[[:space:]]+(?i:administrator|admin|abuse|noc|technical|tech|contact|role|manager)$"; "")),
         "rdap_pfx=" + s(.rdapProfile.prefix),
         "cc=" + s(.geo.countryCode),
-        "reg_cc=" + s(.geo.registeredCountryCode // .rdapProfile.countryCode // .asMetadata.countryCode),
+        "reg_cc=" + s(.geo.registeredCountryCode // .rdapProfile.countryCode),
+        "as_cc=" + s(.asMetadata.countryCode),
         "country_en=" + s(.geo.countryName),
         "country_zh=" + s(.geo.countryNameZh),
         "region_en=" + s(.geo.region),
@@ -1697,16 +3018,24 @@ probe_db_ipforai() {
         "lon=" + s(.geo.longitude),
         "post=" + s(.geo.zipCode),
         "tz=" + s(.geo.timezone),
-        "ptr=" + s(.rdnsProfile.hostname),
+        "ptr=" + (if ((.rdnsProfile | type) == "object" and (.rdnsProfile.available != false)) then s(.rdnsProfile.hostname) else "" end),
+        "ptr_checked=" + (if ((.rdnsProfile | type) == "object" and (.rdnsProfile.available != false) and ((.rdnsProfile.hasPtr == false) or ((.rdnsProfile | has("hostname")) and (.rdnsProfile.hasPtr != true) and ((.rdnsProfile.hostname | type) == "string" or .rdnsProfile.available == true)))) then "1" else "" end),
         "net_type=" + s(.networkProfile.ipType),
         "access_type=" + s(.accessProfile.accessType),
         "as_cat=" + s(.asMetadata.category // .peeringdbMetadata.category // .ownershipProfile.asnEntity.category),
         "dual_isp=" + s(.ownershipProfile.dualIspStatus),
+        "px_avail=" + (if ((.riskProfile | type) == "object" and (.riskProfile.available | type) == "boolean") then (.riskProfile.available | tostring) else "" end),
         "px_is_proxy=" + s(.riskProfile.isProxy),
         "px_type=" + s(.riskProfile.proxyType),
         "px_usage=" + s(.riskProfile.usageType),
         "px_threat=" + s(.riskProfile.threat),
         "px_risk=" + s(.riskProfile.riskLevel),
+        "ab_avail=" + s(if (.abuseProfile | type) == "object" then ((.abuseProfile.spamhausDrop.available == true) or (.abuseProfile.threatLists.available == true)) else "" end),
+        "ab_hit=" + s(if (.abuseProfile | type) == "object" then (
+            if (.abuseProfile.spamhausDrop.matched == true) or (.abuseProfile.threatLists.matched == true) then "true"
+            elif (.abuseProfile.spamhausDrop.matched == false) or (.abuseProfile.threatLists.matched == false) then "false"
+            else "" end
+        ) else "" end),
         "env_score=" + s(.score.environmentScore),
         "env_label=" + s(.score.levelLabel),
         "sub_org=" + s(.ownershipProfile.subnetEntity.name),
@@ -1801,7 +3130,9 @@ ip_in_cidr_list() {
         slash = index(line, "/")
         if (slash <= 0) next
         net = substr(line, 1, slash - 1)
-        plen = substr(line, slash + 1) + 0
+        plen_s = substr(line, slash + 1)
+        if (plen_s !~ /^[0-9]+$/) next
+        plen = plen_s + 0
         if (is_v6) {
             if (index(net, ":") == 0 || plen < 0 || plen > 128) next
             if (v6_to_bin(net, nb)) {
@@ -1966,7 +3297,9 @@ resolve_rfc8805_geofeed_entry() {
         slash = index(pfx, "/")
         if (slash <= 0) next
         net = substr(pfx, 1, slash - 1)
-        plen = substr(pfx, slash + 1) + 0
+        plen_s = substr(pfx, slash + 1)
+        if (plen_s !~ /^[0-9]+$/) next
+        plen = plen_s + 0
         matched = 0
         if (is_v6) {
             if (index(net, ":") > 0 && plen >= 0 && plen <= 128 && plen >= best_plen) {
@@ -1990,9 +3323,12 @@ resolve_rfc8805_geofeed_entry() {
             sub(/^[A-Za-z][A-Za-z]-/, "", reg)
             cty = (nf >= 4 ? trim(f[4]) : "")
             pst = (nf >= 5 ? trim(f[5]) : "")
+            best_plen = plen
             if (cc != "" || cty != "") {
-                best_plen = plen
                 best_out = cc "|" reg "|" cty "|" pst
+            } else {
+                # RFC 8805 Section 2.1.1.2: empty fields on a more-specific prefix suppress parent inheritance
+                best_out = ""
             }
         }
     }
@@ -2295,9 +3631,12 @@ resolve_consensus_geo_tuple() {
         c_reg = $4; c_cty = $5; c_pst = $6; c_lat = $7; c_lon = $8; c_tz = $9
         c_rzh = (NF >= 10 ? $10 : ""); c_czh = (NF >= 11 ? $11 : "")
         if (c_cty == "" && !is_num_coord(c_lat, c_lon)) next
+        # Never allow a conflicting foreign-country tuple to pollute consensus_cc geolocation
+        if (TCC != "" && c_cc != "" && c_cc != TCC) next
         n++
         src[n] = $1; wt[n] = ($2 + 0 > 0 ? $2 + 0 : 1.0)
         cc[n] = c_cc; reg[n] = c_reg; cty[n] = c_cty; nc[n] = norm_city(c_cty)
+        nreg[n] = norm_city(c_reg)
         pst[n] = c_pst; lat[n] = c_lat; lon[n] = c_lon; tz[n] = c_tz
         rzh[n] = c_rzh; czh[n] = c_czh
         if (TCC != "" && c_cc == TCC) {
@@ -2325,7 +3664,12 @@ resolve_consensus_geo_tuple() {
             placed = 0
             for (c = 1; c <= n_cl; c++) {
                 rep = cl_rep[c]
-                if ((nc[i] != "" && nc[i] == nc[rep]) || close_coords(lat[i], lon[i], lat[rep], lon[rep], 0.58)) {
+                same_name = (nc[i] != "" && nc[i] == nc[rep])
+                # Do not merge same-named cities in different states/provinces (e.g. Springfield IL vs Springfield MA)
+                if (same_name && nreg[i] != "" && nreg[rep] != "" && nreg[i] != nreg[rep] && !close_coords(lat[i], lon[i], lat[rep], lon[rep], 0.58)) {
+                    same_name = 0
+                }
+                if (same_name || close_coords(lat[i], lon[i], lat[rep], lon[rep], 0.58)) {
                     cl_id[k] = c
                     cl_score[c] += wt[i]
                     placed = 1
@@ -2361,6 +3705,7 @@ resolve_consensus_geo_tuple() {
             exit
         }
 
+        # Pick highest-weight anchor inside the winning cluster (preferring full city+coords)
         anc = 0; anc_w = -1
         for (k = 1; k <= m; k++) {
             if (cl_id[k] != best_c) continue
@@ -2376,18 +3721,22 @@ resolve_consensus_geo_tuple() {
         o_tz  = tz[anc]
         o_rzh = rzh[anc]; o_czh = czh[anc]
 
-        if (best_c == gf_matched_c && gf_post != "" && o_pst == "") o_pst = gf_post
+        if (best_c == gf_matched_c && gf_post != "" && o_pst == "" && (gf_nc == "" || gf_nc == nc[anc])) o_pst = gf_post
 
+        # Fill missing attributes ONLY from members matching the anchor city (never mix Newark zh/postal into New York)
         for (k = 1; k <= m; k++) {
             if (cl_id[k] != best_c) continue
             i = valid[k]
-            if (o_reg == "" && reg[i] != "") o_reg = reg[i]
-            if (o_cty == "" && cty[i] != "") o_cty = cty[i]
-            if (o_pst == "" && pst[i] != "") o_pst = pst[i]
+            same_anc_city = (nc[anc] == "" || nc[i] == nc[anc])
+            if (same_anc_city && (nreg[anc] == "" || nreg[i] == "" || nreg[i] == nreg[anc])) {
+                if (o_reg == "" && reg[i] != "") o_reg = reg[i]
+                if (o_cty == "" && cty[i] != "") o_cty = cty[i]
+                if (o_pst == "" && pst[i] != "") o_pst = pst[i]
+                if (o_rzh == "" && rzh[i] != "") o_rzh = rzh[i]
+                if (o_czh == "" && czh[i] != "") o_czh = czh[i]
+            }
             if (o_lat == "" && is_num_coord(lat[i], lon[i])) { o_lat = lat[i]; o_lon = lon[i] }
             if (o_tz  == "" && tz[i] != "")  o_tz = tz[i]
-            if (o_rzh == "" && rzh[i] != "") o_rzh = rzh[i]
-            if (o_czh == "" && czh[i] != "") o_czh = czh[i]
         }
         printf "%s|%s|%s|%s|%s|%s|%s|%s\n", o_reg, o_cty, o_pst, o_lat, o_lon, o_tz, o_rzh, o_czh
     }')
@@ -2410,22 +3759,31 @@ resolve_consensus_geo_tuple() {
     printf '%s|%s|%s|%s|%s|%s\n' "$disp_reg" "$disp_cty" "$o_pst" "$o_lat" "$o_lon" "$o_tz"
 }
 
-# Determine Native IP (1) vs Broadcast/Anycast IP (0) strictly from authoritative
-# 5-RIR delegation/RDAP/WHOIS records, active BGP Anycast prefix tables, and
-# primary GeoIP consensus — zero reliance on third-party broadcast flags (e.g. IPPure/IPForAI).
-# Args: <actual_cc> <rir_cc> <sub_reg_cc> <auth_status_chk> <bgp_anycast>
+# Determine Native IP (1), Broadcast/Anycast IP (0), or Unverified (-1) strictly from
+# authoritative 5-RIR delegation/RDAP/WHOIS records, active BGP Anycast prefix tables, and
+# primary GeoIP consensus — never fabricates Native IP when registration or GeoIP data is missing.
+# Args: <actual_cc> <rir_cc> <sub_reg_cc> <auth_status_chk> <bgp_anycast> [fallback_reg_cc]
 resolve_is_native_ip() {
-    local _cc="$1" _rir_cc="$2" _sub_cc="$3" _auth_st="$4" _bgp_any="$5"
+    local _cc="${1^^}" _rir_cc="${2^^}" _sub_cc="${3^^}" _auth_st="$4" _bgp_any="$5" _fb_reg="${6:-}"
+    _fb_reg="${_fb_reg^^}"
 
     if [[ "${_auth_st^^}" == *"ANYCAST"* || "$_bgp_any" == "1" ]]; then
         printf '0'
         return 0
     fi
+    [[ "$_sub_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && _sub_cc=""
+    [[ "$_rir_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && _rir_cc=""
+    [[ "$_fb_reg" =~ ^(EU|ZZ|XX|AP)$ ]] && _fb_reg=""
+    [[ "$_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && _cc=""
+
     # Longest-prefix authoritative RIR registration wins: an officially registered child subnet
-    # (RDAP/WHOIS inetnum/inet6num country) overrides parent LIR corporate headquarters country
-    # (e.g. a US-incorporated LIR assigning a GB RIPE subnet physically routed in GB).
-    local _eff_reg_cc="${_sub_cc:-$_rir_cc}"
-    if [[ -n "$_eff_reg_cc" && -n "$_cc" && "$_eff_reg_cc" != "$_cc" ]]; then
+    # (RDAP/WHOIS inetnum/inet6num country) overrides parent LIR corporate headquarters country.
+    local _eff_reg_cc="${_sub_cc:-${_rir_cc:-$_fb_reg}}"
+    if [[ -z "$_eff_reg_cc" || -z "$_cc" ]]; then
+        printf '%s' '-1'
+        return 0
+    fi
+    if [[ "$_eff_reg_cc" != "$_cc" ]]; then
         printf '0'
         return 0
     fi
@@ -2440,11 +3798,10 @@ probe_authoritative_rir() {
     rir_fetch() {
         local url="$1" tm="${2:-10}" res=""
         if [[ -n "${RAW_PROXY:-}" && -n "${PROXY_REMOTE:-}" ]]; then
-            res=$(curl -q -A "$UA_CHROME" ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
+            res=$(curl -q -A "$UA_CHROME" --noproxy '' ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         elif [[ -n "${USE_NIC:-}" ]]; then
             res=$(curl -q -A "$UA_CHROME" --noproxy '*' --interface "$USE_NIC" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
-        fi
-        if [[ -z "$res" || "$res" != *"{"* ]]; then
+        else
             res=$(curl -q -A "$UA_CHROME" -fsSL --connect-timeout 4 --max-time "$tm" --retry 1 "$url" 2>/dev/null || true)
         fi
         [[ -n "$res" && "$res" == *"{"* ]] && printf '%s' "$res" || true
@@ -2453,14 +3810,18 @@ probe_authoritative_rir() {
     rir_fetch_raw() {
         local url="$1" tm="${2:-5}" res=""
         if [[ -n "${RAW_PROXY:-}" && -n "${PROXY_REMOTE:-}" ]]; then
-            res=$(curl -q -A "$UA_CHROME" ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 3 --max-time "$tm" "$url" 2>/dev/null || true)
+            res=$(curl -q -A "$UA_CHROME" --noproxy '' ${USE_NIC:+--interface "$USE_NIC"} -x "$PROXY_REMOTE" -fsSL --connect-timeout 3 --max-time "$tm" "$url" 2>/dev/null || true)
         elif [[ -n "${USE_NIC:-}" ]]; then
             res=$(curl -q -A "$UA_CHROME" --noproxy '*' --interface "$USE_NIC" -fsSL --connect-timeout 3 --max-time "$tm" "$url" 2>/dev/null || true)
-        fi
-        if [[ -z "$res" ]]; then
+        else
             res=$(curl -q -A "$UA_CHROME" -fsSL --connect-timeout 3 --max-time "$tm" "$url" 2>/dev/null || true)
         fi
         [[ -n "$res" ]] && printf '%s' "$res" || true
+    }
+
+    _is_valid_rdap_obj() {
+        local payload="$1"
+        [[ -n "$payload" ]] && jq -e 'type == "object" and (has("errorCode") | not) and (has("handle") or has("startAddress") or has("endAddress") or has("startAutnum") or has("cidr0_cidrs") or has("port43") or has("entities"))' >/dev/null 2>&1 <<<"$payload"
     }
 
     # Wave 1: Query official RIPE NCC RIS/RIR/WHOIS/History, 5-RIR RDAP, RIR DNS mirror & BGP Anycast table in parallel
@@ -2482,10 +3843,10 @@ probe_authoritative_rir() {
     (
         local rdap_ip=""
         rdap_ip=$(rir_fetch "https://rdap.arin.net/registry/ip/${ip}" 10)
-        if [[ -z "$rdap_ip" ]]; then
+        if ! _is_valid_rdap_obj "$rdap_ip"; then
             rdap_ip=$(rir_fetch "https://rdap.db.ripe.net/ip/${ip}" 8)
         fi
-        [[ -n "$rdap_ip" ]] && printf '%s' "$rdap_ip" >"$sub_dir/rdap_ip_raw"
+        _is_valid_rdap_obj "$rdap_ip" && printf '%s' "$rdap_ip" >"$sub_dir/rdap_ip_raw"
     ) &
     (
         local ac_url="https://raw.githubusercontent.com/bgptools/anycast-prefixes/master/anycatch-v4-prefixes.txt"
@@ -2507,16 +3868,53 @@ probe_authoritative_rir() {
     fi
     wait
 
-    local bgp_pfx="" cur_asn=""
+    local bgp_pfx="" cur_asn="" asn_confirmed_unassigned=0
     if [[ -s "$sub_dir/net_raw" ]]; then
         bgp_pfx=$(jq -r '.data.prefix // empty' <"$sub_dir/net_raw" 2>/dev/null || true)
         cur_asn=$(jq -r '.data.asns[0] // empty' <"$sub_dir/net_raw" 2>/dev/null || true)
+        if [[ -z "$cur_asn" ]] && jq -e '.status == "ok" and (.data.asns | type == "array") and (.data.asns | length == 0)' <"$sub_dir/net_raw" >/dev/null 2>&1; then
+            asn_confirmed_unassigned=1
+        fi
     fi
     if [[ -z "$cur_asn" && -s "$sub_dir/whois_raw" ]]; then
         cur_asn=$(jq -r '[.data.irr_records[]?[]? | select((.key|ascii_downcase)=="origin") | (.value|tostring|sub("^(?i:AS)";""))][0] // empty' <"$sub_dir/whois_raw" 2>/dev/null || true)
     fi
 
-    # Extract chronological BGP hops covering the exact IP
+    # Pre-parse Team Cymru DNS TXT before Wave 2 so Cymru-only ASNs still receive AS-name & RDAP autnum lookups
+    local cymru_asn="" cymru_pfx="" cymru_cc="" cymru_rir="" cymru_date=""
+    if [[ -s "$sub_dir/cymru_orig_raw" ]]; then
+        IFS='|' read -r cymru_asn cymru_pfx cymru_cc cymru_rir cymru_date < <(
+            LC_ALL=C awk -F'\\|' '
+            {
+                gsub(/^[" \t]+|[" \t\r]+$/, "", $0)
+                n = split($0, f, "\\|")
+                if (n < 3) next
+                for (i = 1; i <= n; i++) gsub(/^[ \t]+|[ \t]+$/, "", f[i])
+                split(f[2], pf, "/")
+                plen = (pf[2] ~ /^[0-9]+$/ ? pf[2] + 0 : -1)
+                if (plen > best_plen) {
+                    best_plen = plen
+                    split(f[1], as_arr, " ")
+                    asn = as_arr[1]
+                    sub(/^[Aa][Ss]/, "", asn)
+                    pfx = f[2]
+                    cc = toupper(f[3])
+                    rir = tolower(f[4])
+                    if (rir == "ripencc") rir = "RIPE"
+                    else if (rir != "") rir = toupper(rir)
+                    dt = (n >= 5 && f[5] ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && f[5] !~ /^1970/ ? f[5] : "")
+                }
+            }
+            BEGIN { best_plen = -2 }
+            END { if (best_plen >= -1) printf "%s|%s|%s|%s|%s\n", asn, pfx, cc, rir, dt }' <"$sub_dir/cymru_orig_raw"
+        )
+    fi
+    cur_asn="${cur_asn#[Aa][Ss]}"
+    [[ -z "$cur_asn" && "$cymru_asn" =~ ^[0-9]+$ ]] && cur_asn="$cymru_asn"
+    [[ -n "$cur_asn" ]] && asn_confirmed_unassigned=0
+    [[ -z "$bgp_pfx" && -n "$cymru_pfx" ]] && bgp_pfx="$cymru_pfx"
+
+    # Extract chronological BGP hops covering the exact IP (preserving multi-month routing gaps)
     local raw_hops="[]"
     if [[ -s "$sub_dir/rhist_raw" ]]; then
         raw_hops=$(jq -c --arg q "$ip" '
@@ -2529,7 +3927,7 @@ probe_authoritative_rir() {
             (if $is_v6 then 64 else 24 end) as $max_plen |
             (if $is_v6 then 8 else 15 end) as $min_peers |
             [ (.data.by_origin // [])[] |
-              .origin as $asn |
+              (.origin | tostring | sub("^(?i:AS)"; "")) as $asn |
               .prefixes[] |
               .prefix as $pfx |
               ((.prefix | split("/")[1] // "0") | tonumber? // 0) as $plen |
@@ -2545,7 +3943,7 @@ probe_authoritative_rir() {
               ) | .[] | { asn: $asn, pfx: $pfx, plen: $plen, start: .s, end: .e }
             ] | sort_by(.start, .plen, .end)
             | reduce .[] as $item ([];
-                if (length > 0 and .[-1].asn == $item.asn) then
+                if (length > 0 and .[-1].asn == $item.asn and (ym($item.start) - ym(.[-1].end)) <= 1) then
                     (if $item.end > .[-1].end or ($item.end == .[-1].end and $item.plen >= .[-1].plen) then
                         .[-1].pfx = $item.pfx | .[-1].plen = $item.plen
                      else . end) |
@@ -2565,7 +3963,7 @@ probe_authoritative_rir() {
                 ($cur + { end: (if $clamped_end < $cur.start then $cur.start else $clamped_end end) })
               ]
             | reduce .[] as $item ([];
-                if (length > 0 and .[-1].asn == $item.asn) then
+                if (length > 0 and .[-1].asn == $item.asn and (ym($item.start) - ym(.[-1].end)) <= 1) then
                     (if $item.end > .[-1].end or ($item.end == .[-1].end and $item.plen >= .[-1].plen) then
                         .[-1].pfx = $item.pfx | .[-1].plen = $item.plen
                      else . end) |
@@ -2602,10 +4000,10 @@ probe_authoritative_rir() {
         (
             local rdap_as=""
             rdap_as=$(rir_fetch "https://rdap.arin.net/registry/autnum/${cur_asn}" 10)
-            if [[ -z "$rdap_as" ]]; then
+            if ! _is_valid_rdap_obj "$rdap_as"; then
                 rdap_as=$(rir_fetch "https://rdap.db.ripe.net/autnum/${cur_asn}" 8)
             fi
-            [[ -n "$rdap_as" ]] && printf '%s' "$rdap_as" >"$sub_dir/rdap_as_raw"
+            _is_valid_rdap_obj "$rdap_as" && printf '%s' "$rdap_as" >"$sub_dir/rdap_as_raw"
         ) &
     fi
     wait
@@ -2639,35 +4037,6 @@ probe_authoritative_rir() {
             ' <"$sub_dir/alloc_raw" 2>/dev/null || true
         )
     fi
-    local cymru_asn="" cymru_pfx="" cymru_cc="" cymru_rir="" cymru_date=""
-    if [[ -s "$sub_dir/cymru_orig_raw" ]]; then
-        IFS='|' read -r cymru_asn cymru_pfx cymru_cc cymru_rir cymru_date < <(
-            LC_ALL=C awk -F'\\|' '
-            {
-                gsub(/^[" \t]+|[" \t\r]+$/, "", $0)
-                n = split($0, f, "\\|")
-                if (n < 3) next
-                for (i = 1; i <= n; i++) gsub(/^[ \t]+|[ \t]+$/, "", f[i])
-                split(f[2], pf, "/")
-                plen = (pf[2] ~ /^[0-9]+$/ ? pf[2] + 0 : -1)
-                if (plen > best_plen) {
-                    best_plen = plen
-                    split(f[1], as_arr, " ")
-                    asn = as_arr[1]
-                    pfx = f[2]
-                    cc = toupper(f[3])
-                    rir = tolower(f[4])
-                    if (rir == "ripencc") rir = "RIPE"
-                    else if (rir != "") rir = toupper(rir)
-                    dt = (n >= 5 && f[5] ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && f[5] !~ /^1970/ ? f[5] : "")
-                }
-            }
-            BEGIN { best_plen = -2 }
-            END { if (best_plen >= -1) printf "%s|%s|%s|%s|%s\n", asn, pfx, cc, rir, dt }' <"$sub_dir/cymru_orig_raw"
-        )
-    fi
-    [[ -z "$cur_asn" && "$cymru_asn" =~ ^[0-9]+$ ]] && cur_asn="$cymru_asn"
-    [[ -z "$bgp_pfx" && -n "$cymru_pfx" ]] && bgp_pfx="$cymru_pfx"
     [[ -z "$rir_cc" && "$cymru_cc" =~ ^[A-Z]{2}$ ]] && rir_cc="$cymru_cc"
 
     local final_rir="${rir_name:-${alloc_rir:-$cymru_rir}}"
@@ -2685,6 +4054,7 @@ probe_authoritative_rir() {
             def is_mnt(s): (s | test("(-MNT$|-NMC$|^MNT-|^MAINT-|^IRT-|^RIPE-NCC|^APNIC-HM|^ARIN-)"; "i"));
             def strip_role(s):
                 clean(s)
+                | sub("[[:space:]]+\\([A-Za-z0-9]+-[A-Za-z0-9-]+\\)$"; "")
                 | sub("([[:space:]]*-[[:space:]]*|[[:space:]]+)(?i:RIPE NCC Role Handle|RIPE Admin|APNIC Admin|ARIN Admin|Role Handle|NOC Contact|Network Team|Technical Contact|Admin Contact|Abuse Contact|Administrator|Admin|NOC|Abuse|Role|Contact|Manager)$"; "")
                 | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"");
             def all_ents: [ .. | objects | select(has("roles") and (.roles | type == "array")) ];
@@ -2715,6 +4085,7 @@ probe_authoritative_rir() {
             def is_mnt(s): (s | test("(-MNT$|-NMC$|^MNT-|^MAINT-|^IRT-|^RIPE-NCC|^APNIC-HM|^ARIN-)"; "i"));
             def strip_role(s):
                 clean(s)
+                | sub("[[:space:]]+\\([A-Za-z0-9]+-[A-Za-z0-9-]+\\)$"; "")
                 | sub("([[:space:]]*-[[:space:]]*|[[:space:]]+)(?i:RIPE NCC Role Handle|RIPE Admin|APNIC Admin|ARIN Admin|Role Handle|NOC Contact|Network Team|Technical Contact|Admin Contact|Abuse Contact|Administrator|Admin|NOC|Abuse|Role|Contact|Manager)$"; "")
                 | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"");
             def ip4_int(s):
@@ -2722,17 +4093,91 @@ probe_authoritative_rir() {
                 if ($o | length) == 4 and ($o | all(. >= 0 and . <= 255)) then
                     ((($o[0] * 256 + $o[1]) * 256 + $o[2]) * 256 + $o[3])
                 else -1 end;
-            def match_cidr(cidrs; target):
-                (ip4_int(target)) as $tv |
-                if $tv >= 0 then
-                    ([ cidrs[]? | select(.v4prefix != null and .length != null) |
-                       (ip4_int(.v4prefix)) as $sv |
-                       (pow(2; 32 - (.length | tonumber))) as $sz |
-                       select($sv >= 0 and $tv >= $sv and $tv < ($sv + $sz)) |
-                       "\(.v4prefix)/\(.length)"
-                     ][0] // ([cidrs[]? | select(.v4prefix != null) | "\(.v4prefix)/\(.length)"][0] // ""))
+            def hex_nibble(c):
+                ("0123456789abcdef" | index(c));
+            def hex4_bits(g):
+                (("0000" + (g | ascii_downcase))[-4:]) as $h |
+                [ range(0; 4) as $i | (hex_nibble($h[$i:($i+1)]) // 0) as $v |
+                  ((($v / 8) | floor) % 2), ((($v / 4) | floor) % 2), ((($v / 2) | floor) % 2), ($v % 2)
+                ] | map(tostring) | join("");
+            def ip6_bits(s):
+                (s | sub("%.*$"; "")) as $c |
+                if ($c | contains(":")) | not then ""
                 else
-                    ([ cidrs[]? | select(.v6prefix != null and .length != null) | "\(.v6prefix)/\(.length)" ][0] // "")
+                    (if ($c | contains("::")) then
+                        ($c | split("::")) as $p |
+                        (if ($p[0] // "") == "" then [] else ($p[0] | split(":")) end) as $l |
+                        (if ($p[1] // "") == "" then [] else ($p[1] | split(":")) end) as $r |
+                        (8 - ($l | length) - ($r | length)) as $z |
+                        if $z < 1 then [] else ($l + ([range(0; $z) | "0"]) + $r) end
+                     else ($c | split(":")) end) as $gs |
+                    if ($gs | length) == 8 then ($gs | map(hex4_bits(.)) | join("")) else "" end
+                end;
+            def range_to_v4_cidr($sa; $ea; $tv):
+                (ip4_int($sa // "")) as $s1 |
+                (ip4_int($ea // "")) as $s2 |
+                if ($s1 >= 0 and $s2 >= $s1) then
+                    if ($tv >= $s1 and $tv <= $s2) then
+                        ($s2 - $s1 + 1) as $cnt |
+                        ((($cnt | log) / (2 | log)) | round) as $lg |
+                        if ($lg >= 0 and $lg <= 32 and (pow(2; $lg) == $cnt) and (($s1 % $cnt) == 0)) then
+                            "\(($sa // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";""))/\(32 - $lg)"
+                        else
+                            "\(($sa // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"")) - \(($ea // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";""))"
+                        end
+                    else "__MISMATCH__" end
+                else "" end;
+            def range_to_v6_cidr($sa; $ea; $tb):
+                (ip6_bits($sa // "")) as $sb1 |
+                (ip6_bits($ea // "")) as $sb2 |
+                if ($sb1 != "" and $sb2 != "") then
+                    if ($tb != "" and $tb >= $sb1 and $tb <= $sb2) then
+                        ([ range(0; 129) as $pl |
+                           select(($sb1[0:$pl] == $sb2[0:$pl]) and
+                                  ($pl == 128 or (($sb1[$pl:] | test("^0+$")) and ($sb2[$pl:] | test("^1+$"))))) |
+                           $pl
+                         ][0] // -1) as $pl6 |
+                        if (($pl6 | type) == "number" and $pl6 >= 0) then
+                            "\(($sa // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";""))/\($pl6)"
+                        else
+                            "\(($sa // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"")) - \(($ea // "") | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";""))"
+                        end
+                    else "__MISMATCH__" end
+                else "" end;
+            def match_cidr($cidrs; $target; $sa; $ea):
+                ([ $cidrs[]? | select((.v4prefix != null or .v6prefix != null) and .length != null) ]) as $any_c |
+                (ip4_int($target)) as $tv |
+                if $tv >= 0 then
+                    ([ $cidrs[]? | select(.v4prefix != null and .length != null) ]) as $v4c |
+                    ([ $v4c[] |
+                       (.length | tonumber? // -1) as $pl |
+                       (ip4_int(.v4prefix)) as $sv |
+                       select($pl >= 0 and $pl <= 32 and $sv >= 0) |
+                       (pow(2; 32 - $pl)) as $sz |
+                       select($tv >= $sv and $tv < ($sv + $sz)) |
+                       { p: "\(.v4prefix)/\($pl)", l: $pl }
+                     ] | sort_by(-.l)[0].p // null) as $hit4 |
+                    if $hit4 != null then $hit4
+                    elif ((($sa // "") | contains(":")) or (($ea // "") | contains(":"))) then "__MISMATCH__"
+                    elif ($any_c | length) > 0 then
+                        (range_to_v4_cidr($sa; $ea; $tv)) as $r4 |
+                        if ($r4 != "" and $r4 != "__MISMATCH__") then $r4 else "__MISMATCH__" end
+                    else range_to_v4_cidr($sa; $ea; $tv) end
+                else
+                    (ip6_bits($target)) as $tb |
+                    ([ $cidrs[]? | select(.v6prefix != null and .length != null) ]) as $v6c |
+                    ([ $v6c[] |
+                       (.length | tonumber? // -1) as $pl |
+                       (ip6_bits(.v6prefix)) as $sb |
+                       select($tb != "" and $sb != "" and $pl >= 0 and $pl <= 128 and ($tb[0:$pl] == $sb[0:$pl])) |
+                       { p: "\(.v6prefix)/\($pl)", l: $pl }
+                     ] | sort_by(-.l)[0].p // null) as $hit6 |
+                    if $hit6 != null then $hit6
+                    elif ((ip4_int($sa // "") >= 0) or (ip4_int($ea // "") >= 0)) then "__MISMATCH__"
+                    elif ($any_c | length) > 0 then
+                        (range_to_v6_cidr($sa; $ea; $tb)) as $r6 |
+                        if ($r6 != "" and $r6 != "__MISMATCH__") then $r6 else "__MISMATCH__" end
+                    else range_to_v6_cidr($sa; $ea; $tb) end
                 end;
             def all_ents: [ .. | objects | select(has("roles") and (.roles | type == "array")) ];
             ((.port43 // "") | ascii_downcase) as $p43 |
@@ -2758,29 +4203,32 @@ probe_authoritative_rir() {
             ([ $ents[] | (.handle // "") | ascii_upcase | select(. != "" and (. | startswith("RIPE-NCC") | not)) ] | unique | join(",")) as $mnts |
             ([ .events[]? | select(.eventAction == "registration") | .eventDate[0:10] | select(startswith("1970") | not) ][0] // "") as $reg_d |
             ([ .events[]? | select(.eventAction == "last changed") | .eventDate[0:10] | select(startswith("1970") | not) ][0] // "") as $chg_d |
-            "rdap_rir=" + $rrir,
-            "rdap_pfx=" + match_cidr(.cidr0_cidrs // []; $qip),
-            "rdap_name=" + clean(.name),
-            "rdap_type=" + clean(.type),
-            "rdap_cc=" + (clean(.country) | ascii_upcase | if length == 2 then . else "" end),
-            "rdap_org_strict=" + $t1,
-            "rdap_org_admin=" + $t2,
-            "rdap_ip_mnts=" + $mnts,
-            "rdap_reg_date=" + $reg_d,
-            "rdap_chg_date=" + $chg_d
+            (match_cidr(.cidr0_cidrs // []; $qip; .startAddress; .endAddress)) as $rpfx |
+            if $rpfx == "__MISMATCH__" then empty else
+                "rdap_rir=" + $rrir,
+                "rdap_pfx=" + $rpfx,
+                "rdap_name=" + clean(.name),
+                "rdap_type=" + clean(.type),
+                "rdap_cc=" + (clean(.country) | ascii_upcase | if length == 2 then . else "" end),
+                "rdap_org_strict=" + $t1,
+                "rdap_org_admin=" + $t2,
+                "rdap_ip_mnts=" + $mnts,
+                "rdap_reg_date=" + $reg_d,
+                "rdap_chg_date=" + $chg_d
+            end
         ' <"$sub_dir/rdap_ip_raw" >"$sub_dir/rdap_ip" 2>/dev/null || true
     fi
 
     # 4. Parse authoritative RIR WHOIS & active-origin IRR route objects + Leasing Marketplaces
     if [[ -s "$sub_dir/whois_raw" ]]; then
-        jq -r --arg ca "$cur_asn" '
+        jq -r --arg ca "$cur_asn" --arg qip "$ip" '
             def clean(x):
                 if x == null then ""
                 else (x|tostring|gsub("&amp;"; "&")|gsub("[\r\n]"; " ")|sub("^[[:space:]]+";"")|sub("[[:space:]]+$";""))
                 end;
             def detect_lease(m):
                 (m | ascii_downcase) as $ml |
-                if ($ml | test("netutils-mnt|ipxo|maint-as834")) then "IPXO"
+                if ($ml | test("netutils-mnt|ipxo|maint-as834([^0-9]|$)")) then "IPXO"
                 elif ($ml | test("larus-mnt|mnt-larus|maint-larus")) then "LARUS"
                 elif ($ml | test("interlir")) then "InterLIR"
                 elif ($ml | test("heficed|kronos-mnt")) then "Heficed"
@@ -2788,10 +4236,78 @@ probe_authoritative_rir() {
                 elif ($ml | test("hilco-mnt|ipv4global")) then "IPv4.Global"
                 elif ($ml | test("daintycloud|alphainfo")) then "AlphaInfo"
                 else "" end;
+            def ip4_int(s):
+                (s | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"") | split(".") | map(tonumber? // -1)) as $o |
+                if ($o | length) == 4 and ($o | all(. >= 0 and . <= 255)) then
+                    ((($o[0] * 256 + $o[1]) * 256 + $o[2]) * 256 + $o[3])
+                else -1 end;
+            def hex_nibble(c): ("0123456789abcdef" | index(c));
+            def hex4_bits(g):
+                (("0000" + (g | ascii_downcase))[-4:]) as $h |
+                [ range(0; 4) as $i | (hex_nibble($h[$i:($i+1)]) // 0) as $v |
+                  ((($v / 8) | floor) % 2), ((($v / 4) | floor) % 2), ((($v / 2) | floor) % 2), ($v % 2)
+                ] | map(tostring) | join("");
+            def ip6_bits(s):
+                (s | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";"") | sub("%.*$"; "")) as $c |
+                if ($c | contains(":")) | not then ""
+                else
+                    (if ($c | contains("::")) then
+                        ($c | split("::")) as $p |
+                        (if ($p[0] // "") == "" then [] else ($p[0] | split(":")) end) as $l |
+                        (if ($p[1] // "") == "" then [] else ($p[1] | split(":")) end) as $r |
+                        (8 - ($l | length) - ($r | length)) as $z |
+                        if $z < 1 then [] else ($l + ([range(0; $z) | "0"]) + $r) end
+                     else ($c | split(":")) end) as $gs |
+                    if ($gs | length) == 8 then ($gs | map(hex4_bits(.)) | join("")) else "" end
+                end;
+            def match_one_spec(spec; tv; tb):
+                (clean(spec)) as $sp |
+                if ($sp | contains("/")) then
+                    ($sp | split("/")) as $ab |
+                    ($ab[1] | tonumber? // -1) as $pl |
+                    if tv >= 0 and $pl >= 0 and $pl <= 32 then
+                        (ip4_int($ab[0])) as $sv |
+                        (pow(2; 32 - $pl)) as $sz |
+                        if ($sv >= 0 and tv >= $sv and tv < ($sv + $sz)) then { p: "\($ab[0] | sub("^[[:space:]]+";""))/\($pl)", s: (1000 + $pl) } else null end
+                    elif tb != "" and $pl >= 0 and $pl <= 128 then
+                        (ip6_bits($ab[0])) as $sb |
+                        if ($sb != "" and tb[0:$pl] == $sb[0:$pl]) then { p: "\($ab[0] | sub("^[[:space:]]+";""))/\($pl)", s: (1000 + $pl) } else null end
+                    else null end
+                elif (tv >= 0 and ($sp | contains("-"))) then
+                    ($sp | split("-")) as $ab |
+                    (ip4_int($ab[0])) as $s1 | (ip4_int($ab[1])) as $s2 |
+                    if ($s1 >= 0 and $s2 >= $s1 and tv >= $s1 and tv <= $s2) then
+                        ($s2 - $s1 + 1) as $cnt |
+                        ((($cnt | log) / (2 | log)) | round) as $lg |
+                        (if ($lg >= 0 and $lg <= 32 and (pow(2; $lg) == $cnt) and (($s1 % $cnt) == 0)) then
+                            "\($ab[0] | sub("^[[:space:]]+";"") | sub("[[:space:]]+$";""))/\(32 - $lg)"
+                         else $sp end) as $norm_p |
+                        { p: $norm_p, s: (1000 + (32 - ((($cnt | log) / (2 | log))))) }
+                    else null end
+                else null end;
+            def rec_match(rec; tv; tb):
+                ([ rec[]? | select((.key|ascii_downcase) as $k | $k=="cidr" or $k=="inetnum" or $k=="inet6num" or $k=="netrange") |
+                   (.value | tostring | split(","))[] | match_one_spec(.; tv; tb) | select(. != null)
+                 ] | sort_by(-.s)[0] // null);
+            (ip4_int($qip)) as $tv |
+            (ip6_bits($qip)) as $tb |
             (.data.records // []) as $all_recs |
             ([ $all_recs[] | select(any(.[]; (.key|ascii_downcase) as $k | $k=="inetnum" or $k=="inet6num" or $k=="netrange" or $k=="cidr")) ]) as $net_recs |
-            (if ($net_recs|length) > 0 then $net_recs[-1] elif ($all_recs|length) > 0 then $all_recs[-1] else [] end) as $last |
-            ([ $last[]? | select((.key|ascii_downcase) as $k | $k=="cidr" or $k=="inetnum" or $k=="inet6num") | .value | select(contains("/")) ][0] // "") as $wpfx |
+            ([ range(0; $net_recs | length) as $idx |
+               $net_recs[$idx] as $r |
+               (rec_match($r; $tv; $tb)) as $m |
+               { r: $r, idx: $idx, s: (if $m != null then $m.s else -1 end), mp: (if $m != null then $m.p else "" end) }
+             ]) as $scored |
+            (if ($scored | map(select(.s >= 0)) | length) > 0 then
+                ($scored | map(select(.s >= 0)) | sort_by(.s, .idx)[-1])
+             elif ($net_recs | length) == 0 and ($all_recs | length) > 0 then
+                { r: $all_recs[-1], idx: 0, s: -1, mp: "" }
+             else
+                { r: [], idx: 0, s: -1, mp: "" }
+             end) as $win |
+            ($win.r) as $last |
+            (if ($win.mp != "") then $win.mp
+             else ([ $last[]? | select((.key|ascii_downcase) as $k | $k=="cidr" or $k=="inetnum" or $k=="inet6num") | .value | select(contains("/")) ][0] // "") end) as $wpfx |
             ([ $last[]? | select((.key|ascii_downcase)=="netname") | .value ][0]) as $wnet |
             ([ $last[]? | select((.key|ascii_downcase) as $k | $k=="org-name" or $k=="organization" or $k=="custname" or $k=="owner") | clean(.value) | sub("[[:space:]]+\\([A-Z0-9-]+\\)$"; "") ][0]) as $worg_strict |
             ([ $last[]? | select((.key|ascii_downcase)=="descr") | .value ][0]) as $wdescr |
@@ -2809,7 +4325,13 @@ probe_authoritative_rir() {
                  ([.[]? | select((.key|ascii_downcase) as $k | $k=="route" or $k=="route6") | clean(.value)][0] // "") as $rp |
                  .[]? | select((.key|ascii_downcase) as $k | $k=="mnt-by" or $k=="remarks") | {p: $rp, m: clean(.value)})
              ] | map(. + {l: detect_lease(.m)}) | map(select(.l != "")) | .[0] // null) as $lease |
-            ([ $last[]? | select((.key|ascii_downcase) as $k | $k=="geofeed" or $k=="remarks") | clean(.value) | capture("(?<u0>https://[A-Za-z0-9._~:/?#\\[\\]@!$&()*+,;=%-]+\\.(?:csv|txt))"; "i") | .u0 ][0] // "") as $wgf |
+            ([ $last[]? |
+               (if ((.key|ascii_downcase) == "geofeed") then
+                   (clean(.value) | capture("(?<u0>https://[A-Za-z0-9._~:/?#\\[\\]@!$&()*+,;=%-]+)"; "i") | .u0)
+                elif ((.key|ascii_downcase) == "remarks") then
+                   (clean(.value) | (capture("(?i:geofeed)[[:space:]:]+(?<u0>https://[A-Za-z0-9._~:/?#\\[\\]@!$&()*+,;=%-]+)") // capture("(?<u0>https://[A-Za-z0-9._~:/?#\\[\\]@!$&()*+,;=%-]+\\.(?:csv|txt))"; "i")) | .u0)
+                else empty end)
+             ][0] // "") as $wgf |
             "w_pfx=" + clean($wpfx),
             "w_netname=" + clean($wnet),
             "w_org_strict=" + clean($worg_strict),
@@ -2940,6 +4462,7 @@ probe_authoritative_rir() {
 
     {
         echo "auth_asn=$cur_asn"
+        echo "asn_unassigned=$asn_confirmed_unassigned"
         echo "bgp_pfx=$bgp_pfx"
         echo "rir=$final_rir"
         echo "rir_pfx=$final_rir_pfx"
@@ -2957,12 +4480,21 @@ probe_authoritative_rir() {
 
 probe_db_iplark_ptr() {
     local ip="$1" out="$2"
-    local resp ptr
+    local resp r_ip ptr
     resp=$(curl_aux -fsS --max-time 5 "https://iplark.com/ipapi/public/ptr?ip=${ip}")
-    if [[ -n "$resp" ]] && jq -e . >/dev/null 2>&1 <<<"$resp"; then
+    if [[ -n "$resp" ]] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$resp"; then
+        r_ip=$(jq -r '.ip // .query // .addr // empty' <<<"$resp")
+        if [[ -n "$r_ip" ]] && ! same_canonical_ip "$r_ip" "$ip"; then
+            return 0
+        fi
         ptr=$(jq -r '.rdns // empty' <<<"$resp")
-        [[ -n "$ptr" && "$ptr" != "null" && "$ptr" != "$ip" ]] && echo "ptr=$ptr" >"$out"
+        if [[ -n "$ptr" && "$ptr" != "null" ]] && ! same_canonical_ip "$ptr" "$ip"; then
+            printf 'ptr=%s\nptr_checked=1\n' "$ptr" >"$out"
+        elif jq -e 'has("rdns")' >/dev/null 2>&1 <<<"$resp"; then
+            printf 'ptr_checked=1\n' >"$out"
+        fi
     fi
+    return 0
 }
 
 probe_db_ipregistry() {
@@ -2985,9 +4517,21 @@ probe_db_ipregistry() {
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
     fi
+    local r_ip
+    r_ip=$(jq -r '.ip // empty' <<<"$resp")
+    same_canonical_ip "$r_ip" "$ip" || return 0
     jq -r '
         def b(x): if x == null then "" else (x|tostring) end;
         def s(x): if x == null then "" else (x|tostring|gsub("[\r\n|]"; " ")) end;
+        def b1(v): if (v | type) == "boolean" then (v | tostring) else "" end;
+        def bor(a; c):
+            if (a == true or c == true) then "true"
+            elif (a == false and c == false) then "false"
+            else "" end;
+        def bor3(a; c; d):
+            if (a == true or c == true or d == true) then "true"
+            elif (a == false and c == false and d == false) then "false"
+            else "" end;
         "utype=" + (.connection.type // ""),
         "ctype=" + (.company.type // ""),
         "cc=" + (.location.country.code // ""),
@@ -2998,11 +4542,12 @@ probe_db_ipregistry() {
         "lon=" + b(.location.longitude),
         "tz=" + s(.time_zone.id),
         "ptr=" + (.hostname // ""),
-        "proxy=" + b(.security.is_proxy or .security.is_residential_proxy),
-        "tor=" + b(.security.is_tor or .security.is_tor_exit),
-        "vpn=" + b(.security.is_vpn),
-        "srv=" + b(.security.is_cloud_provider),
-        "abuse=" + b(.security.is_abuser or .security.is_attacker or .security.is_threat)
+        "ptr_checked=" + (if has("hostname") then "1" else "" end),
+        "proxy=" + bor(.security.is_proxy; .security.is_residential_proxy),
+        "tor=" + bor(.security.is_tor; .security.is_tor_exit),
+        "vpn=" + b1(.security.is_vpn),
+        "srv=" + b1(.security.is_cloud_provider),
+        "abuse=" + bor3(.security.is_abuser; .security.is_attacker; .security.is_threat)
     ' <<<"$resp" >"$out"
 }
 
@@ -3014,16 +4559,44 @@ probe_db_scamalytics() {
         html=$(curl_s "$stack" "https://scamalytics.com/ip/${ip}" -fsSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
     fi
     if [[ -n "$html" && "$html" == *"Fraud Score"* ]]; then
-        local score cc vpn tor srv pub_px web_px bot ext_bl proxy="false"
-        score=$(printf '%s' "$html" | grep -oE '"score"[[:space:]]*:[[:space:]]*"[0-9]+"' | head -n 1 | grep -oE '[0-9]+')
-        [[ -z "$score" ]] && score=$(printf '%s' "$html" | grep -oE 'Fraud Score:[[:space:]]*[0-9]+' | head -n 1 | grep -oE '[0-9]+')
-        cc=$(printf '%s' "$html" | awk '/<th>Country Code<\/th>/{getline; gsub(/<[^>]+>|[[:space:]]/, ""); print; exit}')
+        local score cc vpn tor srv pub_px web_px bot ext_bl proxy="" flat_html scam_ip=""
+        flat_html=$(printf '%s' "$html" | tr '\r\n' '  ')
+        scam_ip=$(printf '%s' "$flat_html" | sed -nE 's/.*"ip"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)
+        if [[ -z "$scam_ip" ]]; then
+            local h1_txt h1_v4 h1_tok h1_cand
+            h1_txt=$(printf '%s' "$flat_html" | sed -nE 's/.*<[hH]1[^>]*>(.*)<\/[hH]1>.*/\1/p' | sed -E 's/<[^>]+>/ /g' | head -n 1)
+            h1_v4=$(printf '%s' "$h1_txt" | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -n 1 || true)
+            if [[ -n "$h1_v4" && -n "$(canon_ip "$h1_v4")" ]]; then
+                scam_ip="$h1_v4"
+            else
+                for h1_tok in $h1_txt; do
+                    h1_cand=$(printf '%s' "$h1_tok" | sed -E 's/^[^A-Za-z0-9:]+//; s/^[Ii][Pp]([Vv][46])?://; s/^[^0-9A-Fa-f:]+//; s/[^0-9A-Fa-f:]+$//; s/([^:]):$/\1/')
+                    if [[ -n "$(canon_ip "$h1_cand")" ]]; then
+                        scam_ip="$h1_cand"
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -n "$scam_ip" ]] && ! same_canonical_ip "$scam_ip" "$ip"; then
+            return 0
+        fi
+        score=$(printf '%s' "$flat_html" | sed -nE 's/.*"score"[[:space:]]*:[[:space:]]*"?([0-9]+(\.[0-9]+)?)"?([[:space:],}]|$).*/\1/p' | head -n 1)
+        if [[ -z "$score" ]]; then
+            score=$(printf '%s' "$flat_html" | sed -nE 's/.*Fraud Score:[[:space:]]*([0-9]+(\.[0-9]+)?)([^0-9A-Za-z._-]|$).*/\1/p' | head -n 1)
+        fi
+        score=$(norm_risk_score "$score")
+        cc=$(printf '%s' "$flat_html" | sed -nE 's/.*<th>[[:space:]]*Country Code[[:space:]]*<\/th>[[:space:]]*<td[^>]*>[[:space:]]*([A-Za-z]{2})[[:space:]]*<\/td>.*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]')
 
         extract_scam_row() {
-            local label="$1"
-            local val
-            val=$(printf '%s' "$html" | awk -v lbl="$label" '$0 ~ "<th>"lbl"</th>" {getline; if ($0 ~ />Yes</) print "true"; else if ($0 ~ />No</) print "false"; exit}')
-            printf '%s' "$val"
+            local label="$1" raw_td clean_td
+            raw_td=$(printf '%s' "$flat_html" | sed -nE "s/.*<th>[[:space:]]*${label}[[:space:]]*<\\/th>[[:space:]]*<td[^>]*>([^<]*)<\\/td>.*/\\1/p" | head -n 1)
+            clean_td=$(printf '%s' "${raw_td,,}" | sed -E 's/&nbsp;/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+            case "$clean_td" in
+                yes|true) printf 'true' ;;
+                no|false) printf 'false' ;;
+                *)        printf '' ;;
+            esac
         }
         vpn=$(extract_scam_row "Anonymizing VPN")
         tor=$(extract_scam_row "Tor Exit Node")
@@ -3039,7 +4612,7 @@ probe_db_scamalytics() {
             proxy=""
         fi
         ext_bl=""
-        if [[ "$html" =~ \"is_blacklisted_external\"[[:space:]]*:[[:space:]]*(true|false) ]]; then
+        if [[ "$flat_html" =~ \"is_blacklisted_external\"[[:space:]]*:[[:space:]]*(true|false) ]]; then
             ext_bl="${BASH_REMATCH[1]}"
         fi
         cat <<EOF >"$out"
@@ -3061,20 +4634,27 @@ probe_db_ipinfo() {
     local resp
     resp=$(curl_s "$stack" "https://ipinfo.io/widget/demo/${ip}" -fsS --max-time 6 \
         -A "$UA_CHROME" -H "Referer: https://ipinfo.io/" 2>/dev/null || true)
-    if [[ -z "$resp" ]] || ! jq -e '.data.ip' >/dev/null 2>&1 <<<"$resp"; then
+    if [[ -z "$resp" ]] || ! jq -e '.data.ip or .country' >/dev/null 2>&1 <<<"$resp"; then
         resp=$(curl_aux -fsS --max-time 6 -A "$UA_CHROME" -H "Referer: https://ipinfo.io/" \
             "https://ipinfo.io/widget/demo/${ip}")
     fi
-    if [[ -z "$resp" ]] || ! jq -e '.data.ip' >/dev/null 2>&1 <<<"$resp"; then
+    if [[ -z "$resp" ]] || ! jq -e '.data.ip or .country' >/dev/null 2>&1 <<<"$resp"; then
+        return 0
+    fi
+    local r_ip
+    r_ip=$(jq -r '.data.ip // .ip // empty' <<<"$resp")
+    if [[ -n "$r_ip" ]] && ! same_canonical_ip "$r_ip" "$ip"; then
         return 0
     fi
     jq -r '
         def b(x): if x == null then "" else (x|tostring) end;
+        def b1(x): if (x | type) == "boolean" then (x|tostring) else "" end;
         def s(x): if x == null then "" else (x|tostring|gsub("[\r\n|]"; " ")) end;
-        .data as $d |
+        (if (.data | type) == "object" then .data else . end) as $d |
+        (($d.privacy | type) == "object") as $has_priv |
         (($d.loc // "") | split(",")) as $ll |
-        ($d.asn.type // "") as $at |
-        ($d.company.type // $at) as $ct |
+        (if ($d.asn | type) == "object" then ($d.asn.type // "") else "" end) as $at |
+        (if ($d.company | type) == "object" then ($d.company.type // "") else "" end) as $ct |
         "cc=" + ($d.country // ""),
         "region=" + s($d.region),
         "city=" + s($d.city),
@@ -3084,16 +4664,21 @@ probe_db_ipinfo() {
         "tz=" + s($d.timezone),
         "ctype=" + $ct,
         "utype=" + (
-            if $d.privacy.tor == true then "tor"
-            elif $d.privacy.vpn == true then "vpn"
-            elif ($d.privacy.proxy == true or $d.privacy.relay == true) then "proxy"
-            elif $d.privacy.hosting == true then "hosting"
+            if ($has_priv and $d.privacy.tor == true) then "tor"
+            elif ($has_priv and $d.privacy.vpn == true) then "vpn"
+            elif ($has_priv and ($d.privacy.proxy == true or $d.privacy.relay == true)) then "proxy"
+            elif ($has_priv and $d.privacy.hosting == true) then "hosting"
             else $at end
         ),
-        "proxy=" + b(($d.privacy.proxy == true) or ($d.privacy.relay == true)),
-        "tor=" + b($d.privacy.tor),
-        "vpn=" + b($d.privacy.vpn),
-        "srv=" + b($d.privacy.hosting)
+        "proxy=" + (
+            if ($has_priv | not) then ""
+            elif ($d.privacy.proxy == true or $d.privacy.relay == true) then "true"
+            elif ($d.privacy.proxy == false and $d.privacy.relay == false) then "false"
+            else "" end
+        ),
+        "tor=" + (if $has_priv then b1($d.privacy.tor) else "" end),
+        "vpn=" + (if $has_priv then b1($d.privacy.vpn) else "" end),
+        "srv=" + (if $has_priv then b1($d.privacy.hosting) else "" end)
     ' <<<"$resp" >"$out"
 }
 
@@ -3108,6 +4693,11 @@ probe_db_ipwhois() {
     decoded=$(jq -r '.html // empty' <<<"$raw" 2>/dev/null | base64 -d 2>/dev/null | \
         sed -E 's/<\/?span[^>]*>//g; s/<[^>]+>[^<]*<\/[^>]+>//g; s/^([[:space:]]*)([a-z_]+)[[:space:]]*\{/\1"\2": {/g' || true)
     if [[ -z "$decoded" ]] || ! jq -e '.success' >/dev/null 2>&1 <<<"$decoded"; then
+        return 0
+    fi
+    local r_ip
+    r_ip=$(jq -r '.ip // empty' <<<"$decoded")
+    if [[ -n "$r_ip" ]] && ! same_canonical_ip "$r_ip" "$ip"; then
         return 0
     fi
     jq -r '
@@ -3134,6 +4724,9 @@ probe_db_ipquery() {
     if [[ -z "$resp" ]] || ! jq -e '.ip' >/dev/null 2>&1 <<<"$resp"; then
         return 0
     fi
+    local r_ip
+    r_ip=$(jq -r '.ip // empty' <<<"$resp")
+    same_canonical_ip "$r_ip" "$ip" || return 0
     jq -r '
         def b(x): if x == null then "" else (x|tostring) end;
         def s(x): if x == null then "" else (x|tostring|gsub("[\r\n|]"; " ")) end;
@@ -3144,14 +4737,65 @@ probe_db_ipquery() {
         "lat=" + b(.location.latitude),
         "lon=" + b(.location.longitude),
         "tz=" + s(.location.timezone),
-        "score=" + b(.risk.risk_score),
         "proxy=" + b(.risk.is_proxy),
         "tor=" + b(.risk.is_tor),
         "vpn=" + b(.risk.is_vpn),
         "srv=" + b(.risk.is_datacenter),
         "mobile=" + b(.risk.is_mobile),
-        "ctype=" + (if .risk.is_datacenter == true then "hosting" elif .risk.is_mobile == true then "mobile" else "isp" end)
+        "ctype=" + (
+            if (.risk | type) != "object" then ""
+            elif .risk.is_datacenter == true then "hosting"
+            elif .risk.is_mobile == true then "mobile"
+            elif (.risk.is_vpn == true or .risk.is_proxy == true or .risk.is_tor == true) then "proxy"
+            elif .risk.is_datacenter == false then "isp"
+            else "" end
+        )
     ' <<<"$resp" >"$out"
+}
+
+_extract_proxycheck_score() {
+    local target_ip="$1" payload="$2"
+    [[ -n "$payload" ]] || return 0
+    jq -e '.status == "ok" or .status == "warning"' >/dev/null 2>&1 <<<"$payload" || return 0
+    local target_c cand_k cand_v sc=""
+    target_c=$(canon_ip "$target_ip")
+    [[ -n "$target_c" ]] || return 0
+    while IFS=$'\t' read -r cand_k cand_v; do
+        [[ -z "$cand_k" ]] && continue
+        if [[ "$(canon_ip "$cand_k")" == "$target_c" ]]; then
+            sc=$(norm_risk_score "$cand_v")
+            break
+        fi
+    done < <(
+        jq -r '
+            to_entries[]
+            | select(.key != "status" and .key != "query_time" and .key != "message" and .key != "node" and (.value | type == "object"))
+            | [.key, ((.value.detections.risk // .value.risk) // "" | tostring)]
+            | @tsv
+        ' <<<"$payload" 2>/dev/null || true
+    )
+    [[ -n "$sc" ]] && printf '%s' "$sc" || true
+}
+
+probe_db_proxycheck() {
+    local stack="$1" ip="$2" out="$3"
+    local resp="" sc=""
+    resp=$(curl_s "$stack" "https://proxycheck.io/v3/${ip}" -fsS --max-time 7 -A "$UA_CHROME" 2>/dev/null || true)
+    sc=$(_extract_proxycheck_score "$ip" "$resp")
+    if [[ -z "$sc" ]]; then
+        resp=$(curl_aux -fsS --max-time 7 -A "$UA_CHROME" "https://proxycheck.io/v3/${ip}")
+        sc=$(_extract_proxycheck_score "$ip" "$resp")
+    fi
+    if [[ -z "$sc" ]]; then
+        resp=$(curl_s "$stack" "https://proxycheck.io/v2/${ip}?vpn=3&asn=1&risk=2" -fsS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
+        sc=$(_extract_proxycheck_score "$ip" "$resp")
+    fi
+    if [[ -z "$sc" ]]; then
+        resp=$(curl_aux -fsS --max-time 6 -A "$UA_CHROME" "https://proxycheck.io/v2/${ip}?vpn=3&asn=1&risk=2")
+        sc=$(_extract_proxycheck_score "$ip" "$resp")
+    fi
+    [[ -n "$sc" ]] && printf 'score=%s\n' "$sc" >"$out"
+    return 0
 }
 
 probe_db_ipapi_com() {
@@ -3159,6 +4803,11 @@ probe_db_ipapi_com() {
     local resp
     resp=$(curl_aux -fsS --max-time 6 "http://ip-api.com/json/${ip}?fields=66846719")
     if [[ -z "$resp" ]] || ! jq -e '.status == "success"' >/dev/null 2>&1 <<<"$resp"; then
+        return 0
+    fi
+    local r_ip
+    r_ip=$(jq -r '.query // empty' <<<"$resp")
+    if [[ -n "$r_ip" ]] && ! same_canonical_ip "$r_ip" "$ip"; then
         return 0
     fi
     jq -r '
@@ -3172,10 +4821,17 @@ probe_db_ipapi_com() {
         "lon=" + b(.lon),
         "tz=" + s(.timezone),
         "ptr=" + (.reverse // ""),
+        "ptr_checked=" + (if has("reverse") then "1" else "" end),
         "proxy=" + b(.proxy),
         "srv=" + b(.hosting),
         "mobile=" + b(.mobile),
-        "utype=" + (if .hosting == true then "hosting" elif .mobile == true then "mobile" else "isp" end)
+        "utype=" + (
+            if .hosting == true then "hosting"
+            elif .proxy == true then "proxy"
+            elif .mobile == true then "mobile"
+            elif (.hosting == false and .proxy == false and .mobile == false) then "isp"
+            else "" end
+        )
     ' <<<"$resp" >"$out"
 }
 
@@ -3192,45 +4848,104 @@ write_media_res() {
 probe_media_tiktok() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "tiktok.com")
-    local body reg
-    body=$(curl_s "$stack" "https://www.tiktok.com/" -fsSL --max-time 10 -A "$UA_CHROME" 2>/dev/null || true)
-    [[ "$body" == *"Please wait..."* || -z "$body" ]] && \
-        body=$(curl_s "$stack" "https://www.tiktok.com/explore" -fsSL --max-time 10 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
+    mth=$(check_dns_unlock_method "tiktok.com" "$stack")
+    local resp meta code="" body reg="" rc=0
+    resp=$(curl_s "$stack" "https://www.tiktok.com/" -sSL --max-time 10 -A "$UA_CHROME" \
+        -w "\n_META_:%{http_code}" 2>/dev/null) || rc=$?
+    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    code="${meta#_META_:}"
+    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
+    if ((rc == 28 || rc == 18)); then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+
+    if [[ "$body" == *"Please wait..."* || -z "$body" || "$code" == "000" ]]; then
+        rc=0
+        resp=$(curl_s "$stack" "https://www.tiktok.com/explore" -sSL --max-time 10 -A "$UA_CHROME" \
+            -w "\n_META_:%{http_code}" 2>/dev/null) || rc=$?
+        meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+        code="${meta#_META_:}"
+        body=$(printf '%s' "$resp" | sed '/^_META_:/d')
+    fi
+
+    if [[ -z "$code" || "$code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$code" || "$code" == "000" ) && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+        return
+    fi
+    if [[ "$code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$code" == "403" || "$code" == "451" ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
-    reg=$(printf '%s' "$body" | grep -oE '"region":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
-    if [[ -n "$reg" ]]; then
-        write_media_res "$out" "yes" "$reg" "$mth"
+    if [[ "$code" == "200" ]]; then
+        reg=$(printf '%s' "$body" | grep -oE '"region":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+        if [[ -n "$reg" ]]; then
+            write_media_res "$out" "yes" "$reg" "$mth"
+            return
+        fi
+    elif [[ "$code" != "200" ]]; then
+        write_media_res "$out" "bad" "" ""
         return
     fi
-    body=$(curl_s "$stack" "https://www.tiktok.com/" -fsSL --compressed --max-time 10 -A "$UA_CHROME" \
-        -H "Accept-Language: en" 2>/dev/null || true)
-    reg=$(printf '%s' "$body" | grep -oE '"region":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
-    if [[ -n "$reg" ]]; then
+    rc=0
+    resp=$(curl_s "$stack" "https://www.tiktok.com/" -sSL --compressed --max-time 10 -A "$UA_CHROME" \
+        -H "Accept-Language: en" -w "\n_META_:%{http_code}" 2>/dev/null) || rc=$?
+    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    code="${meta#_META_:}"
+    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
+    if ((rc == 28 || rc == 18)); then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    reg=""
+    [[ "$code" == "200" ]] && reg=$(printf '%s' "$body" | grep -oE '"region":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+    if [[ "$code" == "200" && -n "$reg" ]]; then
         write_media_res "$out" "idc" "$reg" "$mth"
-    else
+    elif [[ "$code" == "403" || "$code" == "451" ]]; then
         write_media_res "$out" "no" "" ""
+    elif [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+    elif [[ "$code" == "200" ]] && [[ "${body,,}" == *"access denied"* || "${body,,}" == *"not available in your country"* || "${body,,}" == *"not available in your region"* ]]; then
+        write_media_res "$out" "no" "" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_media_disney() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "disneyplus.com")
+    mth=$(check_dns_unlock_method "disneyplus.com" "$stack")
     local auth="Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84"
-    local dev_resp assertion
-    dev_resp=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/devices" -fsS --max-time 10 \
+    local dev_raw dev_code="" dev_resp assertion rc=0
+    dev_raw=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/devices" -sS --max-time 10 \
         -A "$UA_CHROME" -X POST -H "authorization: $auth" \
         -H "content-type: application/json; charset=UTF-8" \
-        -d '{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}' 2>/dev/null || true)
-    if [[ -z "$dev_resp" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        -d '{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}' \
+        -w "\n_CODE_:%{http_code}" 2>/dev/null) || rc=$?
+    dev_code=$(printf '%s\n' "$dev_raw" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    dev_resp=$(printf '%s' "$dev_raw" | sed '/^_CODE_:/d')
+    if [[ -z "$dev_code" || "$dev_code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$dev_code" || "$dev_code" == "000" ) && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
         return
     fi
-    if [[ "$dev_resp" == *"403 ERROR"* ]]; then
+    if [[ "$dev_code" == "429" ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+        return
+    fi
+    if [[ "$dev_code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$dev_code" == "403" || "$dev_code" == "451" || "$dev_resp" == *"403 ERROR"* || "$dev_resp" == *"forbidden-location"* ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
@@ -3240,108 +4955,285 @@ probe_media_disney() {
         return
     fi
     local tok_body="grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&latitude=0&longitude=0&platform=browser&subject_token=${assertion}&subject_token_type=urn%3Abamtech%3Aparams%3Aoauth%3Atoken-type%3Adevice"
-    local tok_resp
-    tok_resp=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/token" -sS --max-time 10 \
-        -A "$UA_CHROME" -X POST -H "authorization: $auth" -d "$tok_body" 2>/dev/null || true)
-    if [[ "$tok_resp" == *"forbidden-location"* || "$tok_resp" == *"403 ERROR"* ]]; then
+    local tok_raw tok_code="" tok_resp tok_rc=0
+    tok_raw=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/token" -sS --max-time 10 \
+        -A "$UA_CHROME" -X POST -H "authorization: $auth" -d "$tok_body" \
+        -w "\n_CODE_:%{http_code}" 2>/dev/null) || tok_rc=$?
+    tok_code=$(printf '%s\n' "$tok_raw" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    tok_resp=$(printf '%s' "$tok_raw" | sed '/^_CODE_:/d')
+    if [[ "$tok_code" == "429" && $tok_rc -ne 28 && $tok_rc -ne 18 ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+        return
+    fi
+    if [[ -z "$tok_code" || "$tok_code" == "000" || "$tok_code" =~ ^5[0-9]{2}$ || $tok_rc -eq 28 || $tok_rc -eq 18 ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$tok_code" == "403" || "$tok_code" == "451" || "$tok_resp" == *"forbidden-location"* || "$tok_resp" == *"403 ERROR"* ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
     local refresh_tok
     refresh_tok=$(jq -r '.refresh_token // empty' <<<"$tok_resp" 2>/dev/null || true)
     if [[ -z "$refresh_tok" ]]; then
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
         return
     fi
     local gql_payload
     gql_payload=$(printf '{"query":"mutation refreshToken($input: RefreshTokenInput!) { refreshToken(refreshToken: $input) { activeSession { sessionId } } }","variables":{"input":{"refreshToken":"%s"}}}' "$refresh_tok")
-    local gql_resp
-    gql_resp=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql" -sSL --max-time 10 \
+    local gql_raw gql_code="" gql_resp gql_rc=0
+    gql_raw=$(curl_s "$stack" "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql" -sSL --max-time 10 \
         -A "$UA_CHROME" -X POST \
         -H "authorization: ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84" \
         -H "content-type: application/json" \
-        -d "$gql_payload" 2>/dev/null || true)
+        -d "$gql_payload" -w "\n_CODE_:%{http_code}" 2>/dev/null) || gql_rc=$?
+    gql_code=$(printf '%s\n' "$gql_raw" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    gql_resp=$(printf '%s' "$gql_raw" | sed '/^_CODE_:/d')
+    if [[ -z "$gql_code" || "$gql_code" == "000" || "$gql_code" =~ ^5[0-9]{2}$ || $gql_rc -eq 28 || $gql_rc -eq 18 ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$gql_code" == "429" ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+        return
+    fi
+    if [[ "$gql_code" == "403" || "$gql_code" == "451" || "$gql_resp" == *"forbidden-location"* ]]; then
+        write_media_res "$out" "no" "" ""
+        return
+    fi
+    if [[ "$gql_code" != "200" ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
     local reg sup
     reg=$(jq -r '.extensions.sdk.session.location.countryCode // empty' <<<"$gql_resp" 2>/dev/null || true)
     sup=$(jq -r 'if .extensions.sdk.session.inSupportedLocation == null then "" else (.extensions.sdk.session.inSupportedLocation|tostring) end' <<<"$gql_resp" 2>/dev/null || true)
     local eff_url
     eff_url=$(curl_s "$stack" "https://www.disneyplus.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{url_effective}' 2>/dev/null || true)
 
-    if [[ "$reg" == "JP" ]]; then
-        write_media_res "$out" "yes" "JP" "$mth"
-    elif [[ -n "$reg" && "$eff_url" == *"unavailable"* ]]; then
+    if [[ -n "$reg" && "$eff_url" == *"unavailable"* ]]; then
         write_media_res "$out" "no" "$reg" ""
+    elif [[ "$reg" == "JP" && "$sup" == "true" ]]; then
+        write_media_res "$out" "yes" "JP" "$mth"
     elif [[ -n "$reg" && "$sup" == "true" ]]; then
         write_media_res "$out" "yes" "$reg" "$mth"
     elif [[ -n "$reg" && "$sup" == "false" ]]; then
         write_media_res "$out" "pending" "$reg" "$mth"
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
+    fi
+}
+
+# Pure 3-state classifier for Netflix Original + Non-Original title responses (status|region|method|detail)
+# Never defaults 000/5xx/captive-portal responses to unlocked US; requires positive HTTP 200 Netflix DOM evidence.
+classify_netflix_probe() {
+    local stack="$1" mth="$2" c1="${3:-000}" u1="$4" b1="$5" c2="${6:-000}" u2="$7" b2="$8" rc1="${9:-0}" rc2="${10:-0}"
+
+    ((rc1 == 28 || rc1 == 18)) && c1="000"
+    ((rc2 == 28 || rc2 == 18)) && c2="000"
+    if [[ ( -z "$c1" || "$c1" == "000" ) && ( -z "$c2" || "$c2" == "000" ) ]]; then
+        if [[ "$stack" == "6" && ( $rc1 -eq 6 || $rc1 -eq 7 || $rc1 -eq 0 ) && ( $rc2 -eq 6 || $rc2 -eq 7 || $rc2 -eq 0 ) ]]; then
+            printf 'noipv6|||http_000\n'
+        else
+            printf 'bad|||http_000\n'
+        fi
+        return 0
+    fi
+
+    # Extract region from Netflix JSON context or localized redirect path (/gb/title/..., /jp-en/title/...)
+    local reg=""
+    reg=$(printf '%s\n%s' "$b2" "$b1" | sed -n 's/.*"id":"\([A-Za-z]\{2\}\)"[^}]*"countryName".*/\1/p' | head -n 1)
+    if [[ -z "$reg" ]]; then
+        reg=$(printf '%s\n%s' "$b2" "$b1" | grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' | head -n 1 | grep -oE '[A-Za-z]{2}"$' | tr -d '"' || true)
+    fi
+    if [[ -z "$reg" ]]; then
+        local cand_u
+        for cand_u in "$u2" "$u1"; do
+            if [[ "${cand_u,,}" =~ ^https?://(www\.)?netflix\.com/([a-z]{2})(-[a-z]+)?(/|$) ]]; then
+                reg="${BASH_REMATCH[2]}"
+                break
+            fi
+        done
+    fi
+    reg="${reg^^}"
+    [[ "$reg" =~ ^(XX|ZZ|EU|AP)$ ]] && reg=""
+
+    _nf_single_state() {
+        local c="$1" u="$2" b="$3"
+        [[ -z "$c" || "$c" == "000" ]] && { printf 'err'; return; }
+        local ul="${u,,}" bl="${b,,}"
+        if [[ -n "$u" ]] && ! [[ "$ul" =~ ^https?://([^/?#]+\.)?netflix\.com([/:?#]|$) ]]; then
+            printf 'err'; return
+        fi
+        [[ "$c" == "429" ]] && { printf 'limited'; return; }
+        [[ "$c" =~ ^5[0-9]{2}$ ]] && { printf 'err'; return; }
+        if [[ "$c" == "403" || "$c" == "451" || "$ul" == *"notavailable"* || "$b" == *"NSEZ-403"* ]]; then
+            printf 'hard_block'; return
+        fi
+        if [[ "$ul" =~ ^https?://([^/?#]+\.)?netflix\.com/([a-z]{2}(-[a-z]+)?/)?(login|signin)([/?#]|$) ]] || \
+           [[ "$bl" == *'data-uia="login-page'* || "$bl" == *'data-uia="login-form'* || "$bl" == *'name="userloginid"'* || "$bl" == *'id="id_userloginid"'* ]]; then
+            printf 'login'; return
+        fi
+        if [[ "$c" == "404" || "$b" == *"Oh no!"* || "$b" == *"Not Available"* || "$bl" == *"not available to watch"* || "$b" == *"page-404"* || "$b" == *"error-page"* ]]; then
+            if [[ "$b" == *"netflix"* || "$b" == *"Netflix"* || "$b" == *"nsExp"* ]]; then
+                printf 'title_miss'
+            else
+                printf 'err'
+            fi
+            return
+        fi
+        if [[ "$c" == "200" ]]; then
+            if [[ -n "$u" ]] && ! [[ "$ul" =~ /(title|watch)/[0-9]+ ]]; then
+                printf 'err'; return
+            fi
+            if [[ "$b" == *"nsExp"* || "$b" == *"reactContext"* || "$b" == *"netflix.com/watch"* || \
+                  "$b" == *'"videoId"'* || "$b" == *'"titleId"'* || "$b" == *"Watch "* ]]; then
+                printf 'ok'; return
+            fi
+        fi
+        printf 'err'
+    }
+
+    local s1 s2
+    s1=$(_nf_single_state "$c1" "$u1" "$b1")
+    s2=$(_nf_single_state "$c2" "$u2" "$b2")
+
+    if [[ "$s2" == "ok" ]]; then
+        printf 'yes|%s|%s|http_200\n' "$reg" "$mth"
+    elif [[ "$s1" == "ok" && ( "$s2" == "title_miss" || "$s2" == "hard_block" ) ]]; then
+        printf 'org|%s|%s|originals_only\n' "$reg" "$mth"
+    elif [[ "$s1" == "ok" && "$s2" == "limited" ]]; then
+        printf 'limited|%s|%s|http_429\n' "$reg" "$mth"
+    elif [[ "$s1" == "ok" && ( "$s2" == "err" || "$s2" == "login" ) ]]; then
+        printf 'bad|%s||lic_probe_err\n' "$reg"
+    elif [[ "$s1" == "title_miss" && "$s2" == "title_miss" ]]; then
+        [[ "$reg" == "CN" ]] && printf 'cn|CN||catalog_miss\n' || printf 'no|%s||catalog_miss\n' "$reg"
+    elif [[ "$s1" == "login" || "$s2" == "login" ]]; then
+        printf 'bad|%s||login_redirect\n' "$reg"
+    elif [[ "$s1" == "limited" || "$s2" == "limited" ]]; then
+        printf 'limited|%s||http_429\n' "$reg"
+    elif [[ "$s1" == "hard_block" || "$s2" == "hard_block" ]]; then
+        [[ "$reg" == "CN" ]] && printf 'cn|CN||blocked\n' || printf 'no|%s||blocked\n' "$reg"
+    else
+        printf 'bad|%s||http_%s_%s\n' "$reg" "${c1:-000}" "${c2:-000}"
     fi
 }
 
 probe_media_netflix() {
     local stack="$1" out="$2"
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.netflix.com")" ]]; then
+        write_media_res "$out" "noipv6" "" "" "no_aaaa"
+        return 0
+    fi
     local mth
-    mth=$(check_dns_unlock_method "www.netflix.com")
-    local r1 r2
-    r1=$(curl_s "$stack" "https://www.netflix.com/title/81280792" -sL --max-time 10 -A "$UA_CHROME" -w "\n_URL_:%{url_effective}" 2>/dev/null || true)
-    r2=$(curl_s "$stack" "https://www.netflix.com/title/70143836" -sL --max-time 10 -A "$UA_CHROME" -w "\n_URL_:%{url_effective}" 2>/dev/null || true)
-    if [[ -z "$r1" && -z "$r2" ]]; then
-        write_media_res "$out" "bad" "" ""
-        return
-    fi
-    local reg
-    reg=$(printf '%s' "$r2" | sed -n 's/.*"id":"\([A-Za-z-]*\)".*"countryName".*/\1/p' | head -n 1)
-    [[ -z "$reg" ]] && reg=$(printf '%s' "$r1" | sed -n 's/.*"id":"\([A-Za-z-]*\)".*"countryName".*/\1/p' | head -n 1)
-    if [[ -z "$reg" ]]; then
-        reg=$(printf '%s\n%s' "$r1" "$r2" | sed -n 's|.*_URL_:https://www\.netflix\.com/\([a-z][a-z]\)\([-/].*\)\?$|\1|p' | head -n 1)
-    fi
-    reg="${reg^^}"
-    [[ "$reg" == "TITLE" ]] && reg="US"
+    mth=$(check_dns_unlock_method "www.netflix.com" "$stack")
+    local f1="${out}.1" f2="${out}.2" rc1_f="${out}.rc1" rc2_f="${out}.rc2"
+    (
+        local rc=0
+        curl_s "$stack" "https://www.netflix.com/title/80057281" -sSL --compressed --max-time 10 \
+            -A "$UA_CHROME" -H "Accept-Language: en-US,en;q=0.9" \
+            -w "\n_META_:%{http_code}|%{url_effective}" >"$f1" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc1_f"
+    ) &
+    (
+        local rc=0
+        curl_s "$stack" "https://www.netflix.com/title/70143836" -sSL --compressed --max-time 10 \
+            -A "$UA_CHROME" -H "Accept-Language: en-US,en;q=0.9" \
+            -w "\n_META_:%{http_code}|%{url_effective}" >"$f2" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc2_f"
+    ) &
+    wait
 
-    local oh1=0 oh2=0
-    [[ "$r1" == *"Oh no!"* || "$r1" == *"Not Available"* ]] && oh1=1
-    [[ "$r2" == *"Oh no!"* || "$r2" == *"Not Available"* ]] && oh2=1
+    local raw1="" raw2="" m1="" m2="" c1="000" u1="" b1="" c2="000" u2="" b2="" rc1=0 rc2=0
+    [[ -f "$f1" ]] && raw1=$(cat "$f1")
+    [[ -f "$f2" ]] && raw2=$(cat "$f2")
+    [[ -f "$rc1_f" ]] && rc1=$(cat "$rc1_f")
+    [[ -f "$rc2_f" ]] && rc2=$(cat "$rc2_f")
+    rm -f "$f1" "$f2" "$rc1_f" "$rc2_f"
 
-    if [[ $oh1 -eq 1 && $oh2 -eq 1 ]]; then
-        if [[ "$r1" == *"nsExp"* || -n "$reg" ]]; then
-            write_media_res "$out" "org" "${reg:-US}" "$mth"
-        else
-            write_media_res "$out" "no" "" ""
+    m1=$(printf '%s\n' "$raw1" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$m1" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        c1="${BASH_REMATCH[1]}"; u1="${BASH_REMATCH[2]}"
+    fi
+    b1=$(printf '%s' "$raw1" | sed '/^_META_:/d')
+
+    m2=$(printf '%s\n' "$raw2" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$m2" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        c2="${BASH_REMATCH[1]}"; u2="${BASH_REMATCH[2]}"
+    fi
+    b2=$(printf '%s' "$raw2" | sed '/^_META_:/d')
+
+    # Retry licensed non-original title once if Original succeeded (200) while licensed title hit transient 000/5xx
+    if [[ "$c1" == "200" && ( "$c2" == "000" || "$c2" =~ ^5[0-9]{2}$ ) ]]; then
+        rc2=0
+        raw2=$(curl_s "$stack" "https://www.netflix.com/title/70143836" -sSL --compressed --max-time 8 \
+            -A "$UA_CHROME" -H "Accept-Language: en-US,en;q=0.9" \
+            -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc2=$?
+        m2=$(printf '%s\n' "$raw2" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+        if [[ "$m2" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+            c2="${BASH_REMATCH[1]}"; u2="${BASH_REMATCH[2]}"
         fi
-    elif [[ $oh1 -eq 0 || $oh2 -eq 0 ]]; then
-        write_media_res "$out" "yes" "${reg:-US}" "$mth"
-    else
-        write_media_res "$out" "no" "" ""
+        b2=$(printf '%s' "$raw2" | sed '/^_META_:/d')
     fi
+
+    local st="" reg="" out_mth="" det=""
+    IFS='|' read -r st reg out_mth det <<<"$(classify_netflix_probe "$stack" "$mth" "$c1" "$u1" "$b1" "$c2" "$u2" "$b2" "$rc1" "$rc2")"
+    write_media_res "$out" "$st" "$reg" "$out_mth" "$det"
 }
 
 probe_media_youtube() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "www.youtube.com")
-    local body
-    body=$(curl_s "$stack" "https://www.youtube.com/premium" -sSL --max-time 10 -A "$UA_CHROME" \
+    mth=$(check_dns_unlock_method "www.youtube.com" "$stack")
+    local yt_ck="CONSENT=YES+cb.20220301-11-p0.en+FX+700; SOCS=CAISHAgBEhJnd3NfMjAyNDA1MTUtMF9SQzIaAmVuIAEaBgiAo_2xBg"
+    local resp meta code="" url="" body rc=0
+    resp=$(curl_s "$stack" "https://www.youtube.com/premium" -sSL --max-time 10 -A "$UA_CHROME" \
         -H "Accept-Language: en-US,en;q=0.9" \
-        -b "CONSENT=YES+cb.20220301-11-p0.en+FX+700" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
+        -b "$yt_ck" -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc=$?
+    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        code="${BASH_REMATCH[1]}"
+        url="${BASH_REMATCH[2]}"
+    else
+        code="${meta#_META_:}"
+    fi
+    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
+    if [[ -z "$code" || "$code" == "000" || -z "$body" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$code" || "$code" == "000" ) && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    local url_lc="${url,,}"
+    if [[ -n "$url_lc" ]] && ! [[ "$url_lc" =~ ^https?://([^/?#]+\.)?(youtube\.com|google\.com|google\.cn)([/:?#]|$) ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$url_lc" == *"accounts.google."* || "$url_lc" == *"/servicelogin"* ]] || \
+       grep -qiE '<title>[^<]*Sign in' <<<"$body"; then
         write_media_res "$out" "bad" "" ""
         return
     fi
 
-    if [[ "$body" == *"www.google.cn"* ]]; then
+    if [[ "$body" == *"www.google.cn"* || "$url_lc" == *"google.cn"* ]]; then
         write_media_res "$out" "cn" "CN" ""
         return
     fi
     local reg
-    reg=$(printf '%s' "$body" | grep -oE '"(INNERTUBE_CONTEXT_GL|contentRegion)":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
-    if [[ "$body" == *"google.com/sorry"* || "$body" == *"g-recaptcha"* ]]; then
+    reg=$(printf '%s' "$body" | grep -oE '"(INNERTUBE_CONTEXT_GL|contentRegion)":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+    if [[ "$url_lc" == *"google.com/sorry"* || "$body" == *"google.com/sorry"* || "$body" == *"g-recaptcha"* ]]; then
         write_media_res "$out" "captcha" "$reg" ""
-    elif [[ "$body" == *"Premium is not available in your country"* ]]; then
+    elif [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "$reg" ""
+    elif [[ "$code" == "200" && "$body" == *"Premium is not available in your country"* ]]; then
         write_media_res "$out" "noprem" "$reg" ""
-    elif [[ "$body" == *"ad-free"* || "$body" == *"YouTube Premium"* ]]; then
+    elif [[ "$code" == "200" ]] && [[ "$body" == *"ytInitialData"* || "$body" == *"INNERTUBE_API_KEY"* || "$body" == *"ad-free"* ]] && \
+         [[ "$body" == *"YouTube Premium"* || "$body" == *"ad-free"* ]]; then
         write_media_res "$out" "yes" "$reg" "$mth"
+    elif [[ "$code" == "403" || "$code" == "451" ]]; then
+        write_media_res "$out" "no" "$reg" ""
     else
         write_media_res "$out" "bad" "" ""
     fi
@@ -3351,10 +5243,10 @@ probe_media_youtube() {
 # Handles DVWebNode/Fogg ATVServiceRestricted roadblocks (/servicerestricted), legacy isServiceRestricted,
 # sanctioned/suspended territories, Amazon bot CAPTCHA / AWS WAF challenges, CloudFront 5xx, and off-site redirects.
 classify_amazon_pv_response() {
-    local stack="$1" mth="$2" code="${3:-000}" eff_url="$4" hdr_f="$5" body_f="$6"
+    local stack="$1" mth="$2" code="${3:-000}" eff_url="$4" hdr_f="$5" body_f="$6" rc="${7:-6}"
 
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && printf 'noipv6|||http_000\n' || printf 'bad|||http_000\n'
+    if [[ -z "$code" || "$code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$code" || "$code" == "000" ) && ( $rc -eq 6 || $rc -eq 7 ) ]] && printf 'noipv6|||http_000\n' || printf 'bad|||http_000\n'
         return 0
     fi
 
@@ -3378,17 +5270,27 @@ classify_amazon_pv_response() {
     # Extract territory from RequestContext (present on both storefront and ATVServiceRestricted pages)
     local reg=""
     if [[ -n "$body_f" && -s "$body_f" ]]; then
-        reg=$(LC_ALL=C grep -oE '\\?"currentTerritory\\?"[[:space:]]*:[[:space:]]*\\?"[A-Za-z]{2}\\?"' "$body_f" 2>/dev/null \
-            | head -n 1 | grep -oE '[A-Za-z]{2}\\?"$' | tr -d '\\"' || true)
+        reg=$(LC_ALL=C grep -oE '\\?["'\'']?currentTerritory\\?["'\'']?[[:space:]]*:[[:space:]]*\\?["'\''][A-Za-z]{2}\\?["'\'']' "$body_f" 2>/dev/null \
+            | head -n 1 | grep -oE '[A-Za-z]{2}\\?["'\'']$' | tr -d '\\"'\''' || true)
         reg="${reg^^}"
         [[ "$reg" == "UK" ]] && reg="GB"
         [[ "$reg" =~ ^(XX|ZZ|EU|AP)$ ]] && reg=""
     fi
 
+    # 0. Upstream 5xx server error takes precedence over any residual body tokens
+    if [[ "$code" =~ ^5[0-9]{2}$ ]]; then
+        printf 'bad|%s||http_%s\n' "$reg" "$code"
+        return 0
+    fi
+
     # 1. Amazon automated-access CAPTCHA / AWS WAF JS or CAPTCHA challenge
-    if [[ "$waf_act" == *"captcha"* || "$waf_act" == *"challenge"* || "$code" == "202" || "$code" == "429" ]] || \
+    if [[ "$waf_act" == *"captcha"* || "$waf_act" == *"challenge"* || "$code" == "202" ]] || \
        { [[ -n "$body_f" && -s "$body_f" ]] && LC_ALL=C grep -qiE 'api-services-support@amazon\.com|/errors/validateCaptcha|opfcaptcha\.amazon\.com|awsWafCookieDomainList|gokuProps' "$body_f" 2>/dev/null; }; then
         printf 'captcha|%s||amazon_waf\n' "$reg"
+        return 0
+    fi
+    if [[ "$code" == "429" ]]; then
+        printf 'limited|%s||http_429\n' "$reg"
         return 0
     fi
 
@@ -3403,9 +5305,10 @@ classify_amazon_pv_response() {
     fi
 
     # 3. Service-restricted roadblock:
-    #    - Followed URL path segment /servicerestricted (e.g. /servicerestricted or /region/eu/ServiceRestricted)
-    #    - Modern DVWebNode/Fogg pageType ATVServiceRestricted / route service-restricted-roadblock
-    #    - Legacy "isServiceRestricted": true
+    #    - Followed URL path segment /servicerestricted or /service-restricted (e.g. /region/eu/ServiceRestricted)
+    #    - Modern DVWebNode/Fogg pageType='ATVServiceRestricted' / subPageType='ServiceRestricted' / ATVGeoRestricted
+    #    - Escaped or unescaped route name/path/template service-restricted(-roadblock) or /*/servicerestricted
+    #    - Legacy isServiceRestricted / isGeoRestricted: true / !0 or explicit roadblock heading copy
     local is_restricted=0
     if [[ -n "$eff_url" ]]; then
         local url_no_q="${eff_url%%\?*}"
@@ -3416,12 +5319,12 @@ classify_amazon_pv_response() {
         else
             path_only="/"
         fi
-        if [[ "${path_only,,}" =~ (^|/)servicerestricted(/|$) ]] && [[ "$code" =~ ^2[0-9]{2}$ ]]; then
+        if [[ "${path_only,,}" =~ (^|/)(service[-_]?restricted|georestricted)(/|$) ]] && ! [[ "$code" =~ ^5[0-9]{2}$ ]]; then
             is_restricted=1
         fi
     fi
     if ((is_restricted == 0)) && [[ -n "$body_f" && -s "$body_f" ]]; then
-        if LC_ALL=C grep -qE "pageType['\"\\\\[:space:]:]+ATVServiceRestricted|\"name\"[[:space:]]*:[[:space:]]*\"service-restricted-roadblock\"|\"path\"[[:space:]]*:[[:space:]]*\"(/hp/video)?/servicerestricted\"|\\\\?\"isServiceRestricted\\\\?\"[[:space:]]*:[[:space:]]*true([^A-Za-z0-9_]|$)" "$body_f" 2>/dev/null; then
+        if LC_ALL=C grep -qiE "(sub)?pageType['\"\\\\=[:space:]:]+(ATV)?(Service|Geo)Restricted|\\\\?[\"']name\\\\?[\"'][[:space:]]*:[[:space:]]*\\\\?[\"']service-restricted(-roadblock)?\\\\?[\"']|\\\\?[\"']path\\\\?[\"'][[:space:]]*:[[:space:]]*\\\\?[\"'](/[a-z0-9/_-]+)?/service[-_]?restricted/?\\\\?[\"']|\\\\?[\"']template(Name)?\\\\?[\"'][[:space:]]*:[[:space:]]*\\\\?[\"'][^\"'\\\\]*service[-_]?restricted|\\\\?[\"']?(isServiceRestricted|isGeoRestricted|serviceRestricted)\\\\?[\"']?[[:space:]]*[:=][[:space:]]*(true|!0)([^A-Za-z0-9_]|$)|Service area restriction|Prime Video is not available in your (location|country|region)|This service is unavailable in your (country|region|location)|service-restricted-roadblock|atv-service-restricted" "$body_f" 2>/dev/null; then
             is_restricted=1
         fi
     fi
@@ -3440,7 +5343,13 @@ classify_amazon_pv_response() {
         return 0
     fi
 
-    # 5. Embargoed / officially suspended Prime Video territories guard
+    # 5. Maintenance / outage pages take precedence over residual territory context
+    if LC_ALL=C grep -qiE 'Website Temporarily Unavailable|Service Unavailable' "$body_f" 2>/dev/null; then
+        printf 'bad|||pv_unavailable\n'
+        return 0
+    fi
+
+    # 6. Embargoed / officially suspended Prime Video territories guard
     case "$reg" in
         CN)
             printf 'cn|CN||restricted_territory\n'
@@ -3455,23 +5364,17 @@ classify_amazon_pv_response() {
         return 0
     fi
 
-    if LC_ALL=C grep -qiE 'Website Temporarily Unavailable|Service Unavailable' "$body_f" 2>/dev/null; then
-        printf 'bad|||pv_unavailable\n'
-    elif LC_ALL=C grep -qiE 'dv-web-global-store-data|DVWebNode|primevideo' "$body_f" 2>/dev/null; then
-        printf 'no|||missing_territory\n'
-    else
-        printf 'bad|||unrecognized_200\n'
-    fi
+    printf 'bad|||missing_territory\n'
 }
 
 probe_media_amazon() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.primevideo.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.primevideo.com")" ]]; then
         write_media_res "$out" "noipv6" "" "" "no_aaaa"
         return 0
     fi
     local mth
-    mth=$(check_dns_unlock_method "www.primevideo.com")
+    mth=$(check_dns_unlock_method "www.primevideo.com" "$stack")
 
     local hdr_f="${out}.h" body_f="${out}.b"
     local meta="" code="" eff_url="" rc=0
@@ -3505,10 +5408,10 @@ probe_media_amazon() {
     done
 
     local st="" reg="" out_mth="" det=""
-    if [[ ( -z "$code" || "$code" == "000" ) && "$stack" == "6" && $rc -eq 6 ]]; then
+    if [[ ( -z "$code" || "$code" == "000" ) && "$stack" == "6" && ( $rc -eq 6 || $rc -eq 7 ) ]]; then
         st="noipv6"; reg=""; out_mth=""; det="no_aaaa"
     else
-        IFS='|' read -r st reg out_mth det <<<"$(classify_amazon_pv_response "$stack" "$mth" "$code" "$eff_url" "$hdr_f" "$body_f")"
+        IFS='|' read -r st reg out_mth det <<<"$(classify_amazon_pv_response "$stack" "$mth" "$code" "$eff_url" "$hdr_f" "$body_f" "$rc")"
     fi
     rm -f "$hdr_f" "$body_f"
     write_media_res "$out" "$st" "$reg" "$out_mth" "$det"
@@ -3517,30 +5420,51 @@ probe_media_amazon() {
 probe_media_spotify() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "www.spotify.com")
-    local res code eff_url
-    res=$(curl_s "$stack" "https://www.spotify.com/signup" -sL -o /dev/null --max-time 10 -A "$UA_CHROME" \
-        -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"
-    eff_url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
+    mth=$(check_dns_unlock_method "www.spotify.com" "$stack")
+    local raw meta code="" eff_url="" body="" rc=0
+    raw=$(curl_s "$stack" "https://www.spotify.com/signup" -sSL --compressed --max-time 10 -A "$UA_CHROME" \
+        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc=$?
+    meta=$(printf '%s\n' "$raw" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        code="${BASH_REMATCH[1]}"
+        eff_url="${BASH_REMATCH[2]}"
+    fi
+    body=$(printf '%s' "$raw" | sed '/^_META_:/d')
+    if [[ -z "$code" || "$code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$code" || "$code" == "000" ) && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "" "$mth"
+        return
+    fi
+    if [[ "$code" =~ ^5[0-9]{2}$ ]]; then
         write_media_res "$out" "bad" "" ""
         return
     fi
-    if [[ "$eff_url" == *"why-not-available"* || "$code" == "403" || "$code" == "451" ]]; then
+    local eff_lc="${eff_url,,}"
+    if [[ -n "$eff_lc" ]] && ! [[ "$eff_lc" =~ ^https?://([^/?#]+\.)?spotify\.com([/:?#]|$) ]]; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$eff_lc" == *"why-not-available"* || "$eff_lc" == *"/int/signup"* || "$code" == "403" || "$code" == "451" ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
     local reg=""
-    if [[ "$eff_url" =~ spotify\.com/([a-z]{2})(-[a-z]{2,4})?/signup ]]; then
+    if [[ "$eff_lc" =~ spotify\.com/([a-z]{2})(-[a-z]{2,4})?/signup ]]; then
         reg="${BASH_REMATCH[1]^^}"
         [[ "$reg" == "UK" ]] && reg="GB"
-        [[ "$reg" == "IN" && "$eff_url" == *"/int/"* ]] && reg=""
+        [[ "$reg" == "IN" && "$eff_lc" == *"/int/"* ]] && reg=""
     fi
-    if [[ "$eff_url" == *"/int/signup"* ]]; then
-        write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
-        write_media_res "$out" "yes" "${reg:-US}" "$mth"
+    if [[ -z "$reg" && -n "$body" ]]; then
+        reg=$(printf '%s' "$body" | grep -oiE '"(market|userCountry)"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' | head -n 1 | grep -oE '[A-Za-z]{2}"$' | tr -d '"' | tr '[:lower:]' '[:upper:]' || true)
+        [[ "$reg" == "UK" ]] && reg="GB"
+        [[ "$reg" =~ ^(XX|ZZ|EU|AP)$ ]] && reg=""
+    fi
+    if [[ "$code" == "200" && "$eff_lc" == *"/signup"* ]] && [[ "${body,,}" == *"spotify"* ]] && \
+       ! grep -qiE '(<title>|<title>[^<]*[^A-Za-z])(Sign[[:space:]-]*in|Log[[:space:]-]*in)(</title>|[^A-Za-z<][^<]*</title>)' <<<"$body"; then
+        write_media_res "$out" "yes" "$reg" "$mth"
     else
         write_media_res "$out" "bad" "" ""
     fi
@@ -3549,31 +5473,40 @@ probe_media_spotify() {
 probe_media_reddit() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "www.reddit.com")
+    mth=$(check_dns_unlock_method "www.reddit.com" "$stack")
     local -a extra_res=()
-    if [[ "$stack" == "6" && -z "$RAW_PROXY" ]] && command -v dig >/dev/null 2>&1; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" ]]; then
         local v6_ip
-        v6_ip=$(dig +short +time=2 AAAA reddit.com 2>/dev/null | grep ':' | head -n 1)
-        [[ -z "$v6_ip" ]] && v6_ip=$(dig +short +time=2 AAAA dualstack.reddit.map.fastly.net 2>/dev/null | grep ':' | head -n 1)
+        v6_ip=$(resolve_aaaa "www.reddit.com")
         if [[ -n "$v6_ip" ]]; then
             extra_res=(--resolve "www.reddit.com:443:[${v6_ip}]")
         fi
     fi
 
     # Use TLS 1.3 + HTTP/2 matching Chrome 159 JA4 fingerprint so Fastly does not false-flag clean IPs
-    local home_c chat_resp chat_c html reg=""
-    home_c=$(curl_s "$stack" "https://www.reddit.com/" -sSL -o /dev/null --http2 --tlsv1.3 --max-time 8 \
+    local home_raw home_meta home_c="" home_u="" home_b="" chat_resp chat_meta chat_c="" chat_u="" html reg="" rc_h=0 rc_c=0
+    home_raw=$(curl_s "$stack" "https://www.reddit.com/" -sSL --http2 --tlsv1.3 --compressed --max-time 8 \
         "${extra_res[@]}" -A "$UA_CHROME" \
         -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
         -H "Accept-Language: en-US,en;q=0.9" \
         -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Full-Version-List: $SEC_CH_UA_FULL_VERSION_LIST" \
         -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
         -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" -H "Sec-Fetch-User: ?1" \
-        -w '%{http_code}' 2>/dev/null || true)
-    if [[ -z "$home_c" || "$home_c" == "000" ]]; then
-        home_c=$(curl_s "$stack" "https://www.reddit.com/" -sSL -o /dev/null --max-time 8 \
-            "${extra_res[@]}" -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
+        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc_h=$?
+    home_meta=$(printf '%s\n' "$home_raw" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$home_meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        home_c="${BASH_REMATCH[1]}"; home_u="${BASH_REMATCH[2]}"
     fi
+    if [[ -z "$home_c" || "$home_c" == "000" ]]; then
+        rc_h=0
+        home_raw=$(curl_s "$stack" "https://www.reddit.com/" -sSL --compressed --max-time 8 \
+            "${extra_res[@]}" -A "$UA_CHROME" -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc_h=$?
+        home_meta=$(printf '%s\n' "$home_raw" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+        if [[ "$home_meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+            home_c="${BASH_REMATCH[1]}"; home_u="${BASH_REMATCH[2]}"
+        fi
+    fi
+    home_b=$(printf '%s' "$home_raw" | sed '/^_META_:/d')
 
     chat_resp=$(curl_s "$stack" "https://www.reddit.com/svc/shreddit/reddit-chat" -sSL --http2 --tlsv1.3 --compressed --max-time 8 \
         "${extra_res[@]}" -A "$UA_CHROME" \
@@ -3582,85 +5515,251 @@ probe_media_reddit() {
         -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Full-Version-List: $SEC_CH_UA_FULL_VERSION_LIST" \
         -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
         -H "Sec-Fetch-Dest: empty" -H "Sec-Fetch-Mode: cors" -H "Sec-Fetch-Site: same-origin" \
-        -w "\n%{http_code}" 2>/dev/null || true)
-    chat_c=$(printf '%s' "$chat_resp" | tail -n 1 | tr -d '\r')
-    if [[ -z "$chat_c" || "$chat_c" == "000" ]]; then
-        chat_resp=$(curl_s "$stack" "https://www.reddit.com/svc/shreddit/reddit-chat" -sSL --compressed --max-time 8 \
-            "${extra_res[@]}" -A "$UA_CHROME" -H "Referer: https://www.reddit.com/" -w "\n%{http_code}" 2>/dev/null || true)
-        chat_c=$(printf '%s' "$chat_resp" | tail -n 1 | tr -d '\r')
+        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc_c=$?
+    chat_meta=$(printf '%s\n' "$chat_resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$chat_meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        chat_c="${BASH_REMATCH[1]}"; chat_u="${BASH_REMATCH[2]}"
     fi
-    html=$(printf '%s' "$chat_resp" | sed '$d')
-    reg=$(printf '%s' "$html" | grep -oE 'country="[A-Z]{2}"' | head -n 1 | cut -d'"' -f2)
+    if [[ -z "$chat_c" || "$chat_c" == "000" ]]; then
+        rc_c=0
+        chat_resp=$(curl_s "$stack" "https://www.reddit.com/svc/shreddit/reddit-chat" -sSL --compressed --max-time 8 \
+            "${extra_res[@]}" -A "$UA_CHROME" -H "Referer: https://www.reddit.com/" -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc_c=$?
+        chat_meta=$(printf '%s\n' "$chat_resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+        if [[ "$chat_meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+            chat_c="${BASH_REMATCH[1]}"; chat_u="${BASH_REMATCH[2]}"
+        fi
+    fi
+    ((rc_h == 28 || rc_h == 18)) && home_c="000"
+    ((rc_c == 28 || rc_c == 18)) && chat_c="000"
+    html=$(printf '%s' "$chat_resp" | sed '/^_META_:/d')
+    reg=$(printf '%s\n%s' "$html" "$home_b" | grep -oE 'country="[A-Z]{2}"' | head -n 1 | cut -d'"' -f2 || true)
 
-    if [[ "$home_c" == "200" && "$chat_c" == "200" ]]; then
+    local home_ok=0 chat_ok=0
+    if [[ "$home_c" == "200" ]] && { [[ -z "$home_u" ]] || [[ "${home_u,,}" =~ ^https?://([^/?#]+\.)?reddit\.com([/:?#]|$) ]]; } && \
+       [[ "${home_b,,}" == *"shreddit"* || "${home_b,,}" == *"reddit"* ]] && ! [[ "${home_u,,}" == *"/login"* ]]; then
+        home_ok=1
+    fi
+    if [[ "$chat_c" == "200" ]] && { [[ -z "$chat_u" ]] || [[ "${chat_u,,}" =~ ^https?://([^/?#]+\.)?reddit\.com([/:?#]|$) ]]; } && \
+       [[ "${html,,}" == *"shreddit"* || "${html,,}" == *"reddit"* || -n "$reg" ]] && ! [[ "${chat_u,,}" == *"/login"* ]]; then
+        chat_ok=1
+    fi
+
+    if ((home_ok == 1 && chat_ok == 1)); then
         write_media_res "$out" "yes" "$reg" "$mth"
-    elif [[ "$home_c" == "200" && "$chat_c" != "403" && "$chat_c" != "429" ]]; then
-        write_media_res "$out" "yes" "$reg" "$mth"
-    elif [[ "$home_c" == "200" || "$chat_c" == "200" ]]; then
+    elif ((home_ok == 1 || chat_ok == 1)); then
         write_media_res "$out" "limited" "$reg" "$mth"
-    elif [[ "$home_c" == "403" || "$chat_c" == "403" || "$home_c" == "451" ]]; then
-        write_media_res "$out" "no" "" ""
     elif [[ "$home_c" == "429" || "$chat_c" == "429" ]]; then
         write_media_res "$out" "limited" "$reg" "$mth"
+    elif [[ "$home_c" == "403" || "$chat_c" == "403" || "$home_c" == "451" || "$chat_c" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ ( -z "$home_c" || "$home_c" == "000" ) && ( -z "$chat_c" || "$chat_c" == "000" ) && "$stack" == "6" && ( $rc_h -eq 6 || $rc_h -eq 7 ) ]]; then
+        write_media_res "$out" "noipv6" "" ""
     else
         write_media_res "$out" "bad" "" ""
     fi
 }
 
 # ----------------------------- AI & Search Probes -----------------------------
+# Pure 3-state classifier for ChatGPT Web Compliance API + iOS App Gateway (status|region|method|detail)
+# Rejects HTTP 5xx / 000 / Cloudflare challenges instead of defaulting non-keyword error pages to yes.
+classify_chatgpt_probe() {
+    local stack="$1" mth="$2" cc="${3^^}" c1="${4:-000}" b1="$5" c2="${6:-000}" b2="$7" rc1="${8:-0}" rc2="${9:-0}"
+    [[ "$cc" =~ ^(XX|ZZ|T1)$ ]] && cc=""
+
+    _cgpt_ep_state() {
+        local c="$1" b="$2" mode="$3"
+        [[ -z "$c" || "$c" == "000" ]] && { printf 'err'; return; }
+        local bl="${b,,}"
+        if [[ "$c" =~ ^(403|503)$ ]] && [[ "$bl" == *"just a moment..."* || "$b" == *"__cf_chl_"* || "$b" == *"/cdn-cgi/challenge-platform/"* || "$bl" == *"attention required! | cloudflare"* ]]; then
+            printf 'captcha'; return
+        fi
+        if [[ "$c" =~ ^5[0-9]{2}$ ]]; then
+            printf 'err'; return
+        fi
+        if [[ "$bl" == *"unsupported_country"* || "$bl" == *"not available in your country"* || "$bl" == *"unable to load site"* || "$bl" == *"disallowed_isp"* || "$bl" == *"connected to a disallowed"* ]]; then
+            printf 'block'; return
+        fi
+        if [[ "$mode" == "app" ]] && { [[ "$b" == *"VPN"* ]] || [[ "$bl" =~ something[[:space:]]+went[[:space:]]+wrong.*(vpn|proxy|isp) ]]; }; then
+            printf 'block'; return
+        fi
+        if [[ "$c" == "429" || "$bl" == *'"rate_limit"'* || "$bl" == *"too many requests"* ]]; then
+            printf 'limited'; return
+        fi
+        if [[ "$c" == "403" || "$c" == "451" ]]; then
+            printf 'block'; return
+        fi
+        local b_trim="${b#"${b%%[![:space:]]*}"}"
+        if [[ "$mode" == "web" ]]; then
+            if [[ "$b_trim" == "{"* ]]; then
+                if [[ "$c" == "200" ]] && jq -e 'type == "object" and ((has("cookie_consent_required") and (.cookie_consent_required | type == "boolean")) or (has("need_cookie_consent") and (.need_cookie_consent | type == "boolean")))' <<<"$b" >/dev/null 2>&1; then
+                    printf 'ok'; return
+                fi
+                if [[ "$c" == "401" ]] && jq -e 'type == "object" and (has("error") or has("detail"))' <<<"$b" >/dev/null 2>&1; then
+                    printf 'ok'; return
+                fi
+            fi
+        else
+            if [[ "$b_trim" == "{"* ]]; then
+                local j_info="" j_ok="0" j_st="" j_err="" j_known="0"
+                j_info=$(jq -r 'if type == "object" then [
+                    "1",
+                    (.status // "" | tostring | ascii_downcase),
+                    ((.error.code // .code // .error.type // "") | tostring | ascii_downcase),
+                    (if (has("status") or has("detail") or has("error") or has("message")) then "1" else "0" end)
+                ] | join("|") else "0|||0" end' <<<"$b" 2>/dev/null || echo "0|||0")
+                IFS='|' read -r j_ok j_st j_err j_known <<<"$j_info"
+                if [[ "$j_st" == *"unsupported"* || "$j_st" == *"block"* || "$j_st" == *"disallow"* || \
+                      "$j_err" == *"unsupported"* || "$j_err" == *"block"* || "$j_err" == *"disallow"* ]]; then
+                    printf 'block'; return
+                fi
+                if [[ "$j_st" == *"maintenance"* || "$j_st" == *"outage"* ]]; then
+                    printf 'err'; return
+                fi
+                if [[ "$c" =~ ^(200|401|404)$ && "$j_ok" == "1" && "$j_known" == "1" ]]; then
+                    printf 'ok'; return
+                fi
+            elif [[ "$c" == "404" && "$bl" == *"not found"* && "$bl" != *"<html"* ]]; then
+                printf 'ok'; return
+            fi
+        fi
+        printf 'err'
+    }
+
+    ((rc1 == 28 || rc1 == 18)) && c1="000"
+    ((rc2 == 28 || rc2 == 18)) && c2="000"
+    local web_st app_st b1_lc="${b1,,}" b2_lc="${b2,,}" b2_status=""
+    web_st=$(_cgpt_ep_state "$c1" "$b1" "web")
+    app_st=$(_cgpt_ep_state "$c2" "$b2" "app")
+    local b2_trim="${b2#"${b2%%[![:space:]]*}"}"
+    if [[ "$b2_trim" == "{"* ]]; then
+        b2_status=$(jq -r 'if type == "object" then (.status // "" | tostring | ascii_downcase) else "" end' <<<"$b2" 2>/dev/null || true)
+    fi
+
+    if [[ "$web_st" == "err" && "$app_st" == "err" ]]; then
+        if [[ "$stack" == "6" && ( -z "$c1" || "$c1" == "000" ) && ( -z "$c2" || "$c2" == "000" ) && -z "$cc" && ( $rc1 -eq 6 || $rc1 -eq 7 || $rc1 -eq 0 ) ]]; then
+            printf 'noipv6|||http_000\n'
+        else
+            printf 'bad|%s||http_%s_%s\n' "$cc" "${c1:-000}" "${c2:-000}"
+        fi
+        return 0
+    fi
+
+    if [[ "$b1_lc" == *"unsupported_country"* || "$b1_lc" == *"not available in your country"* || "$b1_lc" == *"unsupported_region"* || \
+          "$b2_lc" == *"unsupported_country"* || "$b2_lc" == *"not available in your country"* || "$b2_lc" == *"unsupported_region"* ]]; then
+        [[ "$cc" == "CN" ]] && printf 'cn|CN||unsupported_region\n' || printf 'no|%s||unsupported_region\n' "$cc"
+        return 0
+    fi
+
+    case "$cc" in
+        CN)
+            printf 'cn|CN||unsupported_region\n'; return 0 ;;
+        HK|MO|RU|BY|IR|KP|SY|CU)
+            printf 'no|%s||unsupported_region\n' "$cc"; return 0 ;;
+    esac
+
+    if [[ "$web_st" == "ok" && "$app_st" == "ok" ]]; then
+        printf 'yes|%s|%s|http_200\n' "$cc" "$mth"
+    elif [[ "$web_st" == "ok" && ( "$app_st" == "block" || "$app_st" == "captcha" ) ]]; then
+        printf 'web|%s|%s|app_restricted\n' "$cc" "$mth"
+    elif [[ "$app_st" == "ok" && ( "$web_st" == "block" || "$web_st" == "captcha" ) ]]; then
+        # server_status/v1 is a non-geo-gated pre-auth plane; do not let it override a blocked web compliance gate
+        if [[ "$b2_status" == "normal" ]]; then
+            if [[ "$web_st" == "captcha" ]]; then
+                printf 'captcha|%s||cf_challenge\n' "$cc"
+            else
+                [[ "$cc" == "CN" ]] && printf 'cn|CN||blocked\n' || printf 'no|%s||blocked\n' "$cc"
+            fi
+        else
+            printf 'app|%s|%s|web_restricted\n' "$cc" "$mth"
+        fi
+    elif [[ "$web_st" == "err" && "$app_st" == "ok" && "$b2_status" == "normal" ]]; then
+        printf 'bad|%s||http_%s_%s\n' "$cc" "${c1:-000}" "${c2:-000}"
+    elif [[ "$web_st" == "ok" || "$app_st" == "ok" ]]; then
+        printf 'limited|%s|%s|partial_ok\n' "$cc" "$mth"
+    elif [[ "$web_st" == "limited" || "$app_st" == "limited" ]]; then
+        printf 'limited|%s||http_429\n' "$cc"
+    elif [[ "$web_st" == "captcha" || "$app_st" == "captcha" ]]; then
+        printf 'captcha|%s||cf_challenge\n' "$cc"
+    else
+        [[ "$cc" == "CN" ]] && printf 'cn|CN||blocked\n' || printf 'no|%s||blocked\n' "$cc"
+    fi
+}
+
 probe_ai_chatgpt() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "chatgpt.com")
-    local r1 r2 trace cc
-    r1=$(curl_s "$stack" "https://api.openai.com/compliance/cookie_requirements" -sS --max-time 10 \
-        -A "$UA_CHROME" -H "authorization: Bearer null" \
-        -H "origin: https://platform.openai.com" -H "referer: https://platform.openai.com/" 2>/dev/null || true)
-    r2=$(curl_s "$stack" "https://ios.chat.openai.com/" -sS --max-time 10 -A "$UA_CHROME" 2>/dev/null || true)
-    trace=$(curl_s "$stack" "https://chatgpt.com/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
-    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
+    mth=$(check_dns_unlock_method "chatgpt.com" "$stack")
+    local ua_ios="ChatGPT/1.2024.352 (iOS 18.2; iPhone16,2; build 12345)"
+    local f1="${out}.1" f2="${out}.2" ft="${out}.tr" rc1_f="${out}.rc1" rc2_f="${out}.rc2"
+    (
+        local rc=0
+        curl_s "$stack" "https://api.openai.com/compliance/cookie_requirements" -sS --max-time 10 \
+            -A "$UA_CHROME" -H "authorization: Bearer null" \
+            -H "origin: https://platform.openai.com" -H "referer: https://platform.openai.com/" \
+            -w "\n_CODE_:%{http_code}" >"$f1" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc1_f"
+    ) &
+    (
+        local rc=0
+        curl_s "$stack" "https://ios.chat.openai.com/public-api/mobile/server_status/v1" -sS --max-time 10 -A "$ua_ios" \
+            -w "\n_CODE_:%{http_code}" >"$f2" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc2_f"
+    ) &
+    (
+        curl_s "$stack" "https://chatgpt.com/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" >"$ft" 2>/dev/null || true
+    ) &
+    wait
 
-    if [[ -z "$r1" && -z "$r2" ]]; then
-        write_media_res "$out" "bad" "" ""
-        return
-    fi
+    local raw1="" raw2="" trace="" c1="000" b1="" c2="000" b2="" cc="" rc1=0 rc2=0
+    [[ -f "$f1" ]] && raw1=$(cat "$f1")
+    [[ -f "$f2" ]] && raw2=$(cat "$f2")
+    [[ -f "$ft" ]] && trace=$(cat "$ft")
+    [[ -f "$rc1_f" ]] && rc1=$(cat "$rc1_f")
+    [[ -f "$rc2_f" ]] && rc2=$(cat "$rc2_f")
+    rm -f "$f1" "$f2" "$ft" "$rc1_f" "$rc2_f"
 
-    local blk_web=0 blk_app=0
-    [[ "$r1" == *"unsupported_country"* || "$r1" == *"not available in your country"* ]] && blk_web=1
-    [[ "$r2" == *"VPN"* || "$r2" == *"unsupported_country"* || "$r2" == *"disallowed_isp"* ]] && blk_app=1
+    c1=$(printf '%s\n' "$raw1" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    b1=$(printf '%s' "$raw1" | sed '/^_CODE_:/d')
+    c2=$(printf '%s\n' "$raw2" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    b2=$(printf '%s' "$raw2" | sed '/^_CODE_:/d')
+    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1 | tr -d '\r')
 
-    # Known OpenAI unsupported regions fallback if API returned empty
-    case "$cc" in
-        CN|HK|MO|RU|BY|IR|KP|SY|CU) blk_web=1; blk_app=1 ;;
-    esac
-
-    if [[ $blk_web -eq 0 && $blk_app -eq 0 ]]; then
-        write_media_res "$out" "yes" "$cc" "$mth"
-    elif [[ $blk_web -eq 0 && $blk_app -eq 1 ]]; then
-        write_media_res "$out" "web" "$cc" "$mth"
-    elif [[ $blk_web -eq 1 && $blk_app -eq 0 ]]; then
-        write_media_res "$out" "app" "$cc" "$mth"
-    else
-        [[ "$cc" == "CN" ]] && write_media_res "$out" "cn" "CN" "" || write_media_res "$out" "no" "$cc" ""
-    fi
+    local st="" reg="" out_mth="" det=""
+    IFS='|' read -r st reg out_mth det <<<"$(classify_chatgpt_probe "$stack" "$mth" "$cc" "$c1" "$b1" "$c2" "$b2" "$rc1" "$rc2")"
+    write_media_res "$out" "$st" "$reg" "$out_mth" "$det"
 }
 
 probe_ai_claude() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "claude.ai")
-    local api_res api_code web_url trace cc
-    api_res=$(curl_s "$stack" "https://api.anthropic.com/v1/messages" -sS --max-time 8 -A "$UA_CHROME" -w "\n%{http_code}" 2>/dev/null || true)
-    api_code=$(printf '%s' "$api_res" | tail -n 1 | tr -d '\r')
+    mth=$(check_dns_unlock_method "claude.ai" "$stack")
+    local api_res api_code api_body web_url trace cc rc=0
+    api_res=$(curl_s "$stack" "https://api.anthropic.com/v1/messages" -sS --max-time 8 -A "$UA_CHROME" -w "\n_CODE_:%{http_code}" 2>/dev/null) || rc=$?
+    api_code=$(printf '%s\n' "$api_res" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    api_body=$(printf '%s' "$api_res" | sed '/^_CODE_:/d')
     web_url=$(curl_s "$stack" "https://claude.ai/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{url_effective}' 2>/dev/null || true)
     trace=$(curl_s "$stack" "https://claude.ai/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
-    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
+    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1 | tr -d '\r')
+    cc="${cc^^}"
+    [[ "$cc" =~ ^(XX|ZZ|T1)$ ]] && cc=""
 
-    if [[ -z "$api_code" || "$api_code" == "000" ]] && [[ -z "$cc" ]]; then
-        write_media_res "$out" "bad" "" ""
+    if [[ -z "$api_code" || "$api_code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$api_code" || "$api_code" == "000" ) && -z "$cc" && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "$cc" ""
         return
     fi
-    if [[ "$web_url" == *"app-unavailable-in-region"* || "$api_res" == *"forbidden"* && "$api_code" == "403" ]]; then
+    if [[ "$api_code" == "429" ]]; then
+        write_media_res "$out" "limited" "$cc" "$mth"
+        return
+    fi
+    if [[ "$api_code" =~ ^(403|503)$ ]] && [[ "${api_body,,}" == *"just a moment..."* || "$api_body" == *"__cf_chl_"* || "$api_body" == *"/cdn-cgi/challenge-platform/"* ]]; then
+        write_media_res "$out" "captcha" "$cc" ""
+        return
+    fi
+    if [[ "$api_code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "$cc" ""
+        return
+    fi
+    if [[ "$web_url" == *"app-unavailable-in-region"* ]] || { [[ "${api_body,,}" == *"forbidden"* ]] && [[ "$api_code" == "403" ]]; }; then
         [[ "$cc" == "CN" ]] && write_media_res "$out" "cn" "CN" "" || write_media_res "$out" "no" "$cc" ""
         return
     fi
@@ -3668,60 +5767,146 @@ probe_ai_claude() {
         CN) write_media_res "$out" "cn" "CN" ""; return ;;
         HK|MO|RU|BY|IR|KP|SY|CU) write_media_res "$out" "no" "$cc" ""; return ;;
     esac
-    if [[ "$api_code" == "405" || "$api_code" == "401" || "$api_code" == "400" ]]; then
+    if [[ "$api_code" == "405" || "$api_code" == "401" || "$api_code" == "400" ]] && \
+       jq -e 'type == "object" and (.type == "error" or (.error | type == "object")) and (((.error.type // "") | ascii_downcase) | IN("invalid_request_error", "authentication_error", "not_found_error", "method_not_allowed"))' <<<"$api_body" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "$cc" "$mth"
-    elif [[ "$api_code" == "403" ]]; then
+    elif [[ "$api_code" == "403" || "$api_code" == "451" ]]; then
         write_media_res "$out" "no" "$cc" ""
     else
         write_media_res "$out" "bad" "$cc" ""
     fi
 }
 
+# Pure 3-state classifier for Gemini batchexecute RPC + /app HTTP response (status|region|method|loc_str)
+# Requires genuine gemini.google.com 200/RPC evidence; never lets google.com homepage footer fake unlock on 000/5xx.
+classify_gemini_probe() {
+    local stack="$1" mth="$2" cc="${3^^}" loc_str="$4" has_k4="${5:-0}" app_code="${6:-000}" app_url="$7" app_body="$8" raw_k4="$9" app_rc="${10:-0}"
+
+    ((app_rc == 28 || app_rc == 18)) && app_code="000"
+    if [[ -z "$app_code" || "$app_code" == "000" ]]; then
+        if [[ "$has_k4" != "1" && "$stack" == "6" && ( $app_rc -eq 6 || $app_rc -eq 7 ) ]]; then
+            printf 'noipv6|||\n'
+        elif [[ "$has_k4" == "1" ]]; then
+            printf 'bad|%s||%s\n' "$cc" "$loc_str"
+        else
+            printf 'bad|||\n'
+        fi
+        return 0
+    fi
+
+    if [[ "$app_code" =~ ^5[0-9]{2}$ ]]; then
+        printf 'bad|%s||%s\n' "$cc" "$loc_str"
+        return 0
+    fi
+    if [[ "$cc" == "CN" || "$app_url" == *"google.cn"* ]]; then
+        printf 'cn|CN||%s\n' "$loc_str"
+        return 0
+    fi
+    if [[ "$app_url" == *"google.com/sorry"* || "$raw_k4" == *"google.com/sorry"* || "$app_body" == *"g-recaptcha"* ]]; then
+        printf 'captcha|%s||%s\n' "$cc" "$loc_str"
+        return 0
+    fi
+    if [[ "$app_code" == "429" ]]; then
+        printf 'limited|%s||%s\n' "$cc" "$loc_str"
+        return 0
+    fi
+    if [[ "$app_url" == *"/faq"* || "$app_url" == *"unavailable"* || "$app_url" == *"support.google.com"* || \
+          "$app_code" == "403" || "$app_code" == "451" || \
+          "${app_body,,}" == *"gemini isn't currently supported in your country"* || \
+          "${app_body,,}" == *"gemini is not currently supported in your country"* ]]; then
+        printf 'no|%s||%s\n' "$cc" "$loc_str"
+        return 0
+    fi
+    case "$cc" in
+        HK|MO|RU|BY|IR|KP|SY|CU)
+            printf 'no|%s||%s\n' "$cc" "$loc_str"
+            return 0 ;;
+    esac
+    local app_url_lc="${app_url,,}"
+    if [[ -n "$app_url_lc" ]] && ! [[ "$app_url_lc" =~ ^https?://([^/?#]+\.)?google\.com([/:?#]|$) ]]; then
+        printf 'bad|||offsite_redirect\n'
+        return 0
+    fi
+    if [[ "$app_url_lc" == *"accounts.google."* || "$app_url_lc" == *"/servicelogin"* ]] || \
+       grep -qiE '<title>[^<]*Sign in' <<<"$app_body"; then
+        if [[ "$has_k4" != "1" ]]; then
+            printf 'bad|%s||%s\n' "$cc" "$loc_str"
+            return 0
+        fi
+    fi
+
+    local app_ok=0
+    if [[ "$app_code" == "200" && "$app_url_lc" != *"consent.google."* && "$app_url_lc" != *"accounts.google."* ]] && \
+       [[ "$app_body" == *"BardChatUi"* ]]; then
+        app_ok=1
+    fi
+    if ((app_ok == 1)); then
+        printf 'yes|%s|%s|%s\n' "$cc" "$mth" "$loc_str"
+    else
+        printf 'bad|%s||%s\n' "$cc" "$loc_str"
+    fi
+}
+
 probe_ai_gemini() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "gemini.google.com")
-    local consent_ck="CONSENT=YES+cb.20220301-11-p0.en+FX+700"
-    local k4_f="${out}.k4" app_f="${out}.app"
+    mth=$(check_dns_unlock_method "gemini.google.com" "$stack")
+    local consent_ck="CONSENT=YES+cb.20220301-11-p0.en+FX+700; SOCS=CAISHAgBEhJnd3NfMjAyNDA1MTUtMF9SQzIaAmVuIAEaBgiAo_2xBg"
+    local k4_f="${out}.k4" k4_rc_f="${out}.k4rc" app_f="${out}.app" rc_f="${out}.rc"
 
     (
+        local krc=0
         curl_s "$stack" "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=K4WWud&hl=en" \
             -sS --max-time 10 -A "$UA_CHROME" \
             -H "Accept-Language: en-US,en;q=0.9" \
             -b "$consent_ck" \
-            --data-urlencode 'f.req=[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]' >"$k4_f" 2>/dev/null || true
+            --data-urlencode 'f.req=[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]' \
+            -w "\n_CODE_:%{http_code}" >"$k4_f" 2>/dev/null || krc=$?
+        printf '%d' "$krc" >"$k4_rc_f"
     ) &
     (
+        local rc=0
         curl_s "$stack" "https://gemini.google.com/app?hl=en" \
             -sSL --max-time 10 -A "$UA_CHROME" \
             -H "Accept-Language: en-US,en;q=0.9" \
             -b "$consent_ck" \
-            -w "\n_CODE_:%{http_code}|_URL_:%{url_effective}" >"$app_f" 2>/dev/null || true
+            -w "\n_CODE_:%{http_code}|_URL_:%{url_effective}" >"$app_f" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc_f"
     ) &
     wait
 
-    local raw="" app_raw="" kline="" loc_str="" cc="" a3="" app_meta="" app_code="" app_url=""
+    local raw="" k4_code="" k4_body="" k4_rc=0 app_raw="" kline="" has_k4=0 loc_str="" cc="" a3="" app_meta="" app_code="000" app_url="" app_body="" app_rc=0
     [[ -f "$k4_f" ]] && raw=$(cat "$k4_f")
+    [[ -f "$k4_rc_f" ]] && k4_rc=$(cat "$k4_rc_f")
     [[ -f "$app_f" ]] && app_raw=$(cat "$app_f")
-    rm -f "$k4_f" "$app_f"
+    [[ -f "$rc_f" ]] && app_rc=$(cat "$rc_f")
+    rm -f "$k4_f" "$k4_rc_f" "$app_f" "$rc_f"
 
-    if [[ -n "$raw" ]]; then
-        kline=$(printf '%s\n' "$raw" | grep '"K4WWud"' | head -n 1)
-        if [[ -n "$kline" ]]; then
-            loc_str=$(printf '%s' "$kline" | jq -r '.[] | select(.[0]=="wrb.fr" and .[1]=="K4WWud") | .[2] | fromjson | .[0][0] // empty' 2>/dev/null | head -n 1 || true)
-            if [[ -z "$loc_str" ]]; then
-                loc_str=$(printf '%s' "$kline" | sed -n 's/.*\[\[\\"\([^\\"]*\)\\",\\"SWML_DESCRIPTION.*/\1/p' | head -n 1)
+    if [[ -n "$raw" ]] && ((k4_rc != 28 && k4_rc != 18)); then
+        k4_code=$(printf '%s\n' "$raw" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+        k4_body=$(printf '%s' "$raw" | sed '/^_CODE_:/d')
+        if [[ -z "$k4_code" || "$k4_code" == "200" ]]; then
+            kline=$(printf '%s\n' "$k4_body" | grep '"K4WWud"' | head -n 1 || true)
+            if [[ -n "$kline" ]]; then
+                if jq -e '.[] | select(.[0]=="wrb.fr" and .[1]=="K4WWud" and (.[2] | type == "string") and ((.[2] | fromjson? | type) == "array") and ((.[2] | fromjson? | length) > 0))' <<<"$kline" >/dev/null 2>&1; then
+                    has_k4=1
+                    loc_str=$(printf '%s' "$kline" | jq -r '.[] | select(.[0]=="wrb.fr" and .[1]=="K4WWud") | .[2] | fromjson | .[0][0] // empty' 2>/dev/null | head -n 1 || true)
+                    if [[ -z "$loc_str" ]]; then
+                        loc_str=$(printf '%s' "$kline" | sed -n 's/.*\[\[\\"\([^\\"]*\)\\",\\"SWML_DESCRIPTION.*/\1/p' | head -n 1)
+                    fi
+                fi
             fi
         fi
     fi
 
     if [[ -n "$app_raw" ]]; then
-        app_meta=$(printf '%s\n' "$app_raw" | grep '^_CODE_:' | tail -n 1 | tr -d '\r')
+        app_meta=$(printf '%s\n' "$app_raw" | grep '^_CODE_:' | tail -n 1 | tr -d '\r' || true)
         if [[ "$app_meta" =~ ^_CODE_:([0-9]+)\|_URL_:(.*)$ ]]; then
             app_code="${BASH_REMATCH[1]}"
             app_url="${BASH_REMATCH[2]}"
         fi
-        a3=$(printf '%s' "$app_raw" | grep -oE ',2,1,200,"[A-Z]{3}"' | head -n 1 | cut -d'"' -f2)
+        app_body=$(printf '%s' "$app_raw" | sed '/^_CODE_:/d')
+        [[ "$app_code" == "200" ]] && a3=$(printf '%s' "$app_body" | grep -oE ',2,1,200,"[A-Z]{3}"' | head -n 1 | cut -d'"' -f2 || true)
     fi
 
     local cc_loc="" cc_a3=""
@@ -3729,7 +5914,8 @@ probe_ai_gemini() {
     [[ -n "$a3" ]] && cc_a3=$(iso3_to_iso2 "$a3")
     cc="${cc_loc:-$cc_a3}"
 
-    if [[ -z "$loc_str" && -z "$cc" ]]; then
+    # Only supplement missing geo display from google.com when gemini.google.com actually responded positively
+    if [[ -z "$loc_str" && -z "$cc" ]] && [[ $has_k4 -eq 1 || ( "$app_code" == "200" && "$app_body" == *"BardChatUi"* ) ]]; then
         local g_home g_foot
         g_home=$(curl_s "$stack" "https://www.google.com/?hl=en" -sSL --max-time 6 -A "$UA_CHROME" \
             -H "Accept-Language: en-US,en;q=0.9" -b "$consent_ck" 2>/dev/null || true)
@@ -3745,55 +5931,53 @@ probe_ai_gemini() {
         loc_str=$(LANG_CODE="en" iso2_to_display_name "$cc")
     fi
 
-    if [[ -z "$loc_str" && ( -z "$app_code" || "$app_code" == "000" ) ]]; then
-        write_media_res "$out" "bad" "" "" ""
-        return
-    fi
-
-    if [[ "$cc" == "CN" || "$app_url" == *"google.cn"* ]]; then
-        write_media_res "$out" "cn" "CN" "" "$loc_str"
-    elif [[ "$app_url" == *"google.com/sorry"* || "$raw" == *"google.com/sorry"* || "$app_code" == "429" ]]; then
-        write_media_res "$out" "captcha" "$cc" "" "$loc_str"
-    elif [[ "$app_url" == *"/faq"* || "$app_url" == *"unavailable"* || "$app_url" == *"support.google.com"* || "$app_code" == "403" || "$app_code" == "451" ]]; then
-        write_media_res "$out" "no" "$cc" "" "$loc_str"
-    else
-        case "$cc" in
-            HK|MO|RU|BY|IR|KP|SY|CU)
-                write_media_res "$out" "no" "$cc" "" "$loc_str" ;;
-            *)
-                if [[ -n "$loc_str" || "$app_code" == "200" ]]; then
-                    write_media_res "$out" "yes" "$cc" "$mth" "$loc_str"
-                else
-                    write_media_res "$out" "bad" "$cc" "" "$loc_str"
-                fi
-                ;;
-        esac
-    fi
+    local st="" reg="" out_mth="" out_loc=""
+    IFS='|' read -r st reg out_mth out_loc <<<"$(classify_gemini_probe "$stack" "$mth" "$cc" "$loc_str" "$has_k4" "$app_code" "$app_url" "$app_body" "$raw" "$app_rc")"
+    write_media_res "$out" "$st" "$reg" "$out_mth" "$out_loc"
 }
 
 probe_ai_grok() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "grok.com")
-    local api_code trace cc
-    api_code=$(curl_s "$stack" "https://api.x.ai/v1/models" -sS -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
+    mth=$(check_dns_unlock_method "grok.com" "$stack")
+    local api_raw api_code="" api_body="" trace cc="" rc=0
+    api_raw=$(curl_s "$stack" "https://api.x.ai/v1/models" -sS --max-time 8 -A "$UA_CHROME" -w "\n_CODE_:%{http_code}" 2>/dev/null) || rc=$?
+    api_code=$(printf '%s\n' "$api_raw" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
+    api_body=$(printf '%s' "$api_raw" | sed '/^_CODE_:/d')
     trace=$(curl_s "$stack" "https://grok.com/cdn-cgi/trace" -sS --max-time 6 -A "$UA_CHROME" 2>/dev/null || true)
-    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1)
+    cc=$(printf '%s\n' "$trace" | sed -n 's/^loc=//p' | head -n 1 | tr -d '\r')
+    cc="${cc^^}"
+    [[ "$cc" =~ ^(XX|ZZ|T1)$ ]] && cc=""
 
-    if [[ -z "$api_code" || "$api_code" == "000" ]]; then
-        write_media_res "$out" "bad" "" ""
+    if [[ -z "$api_code" || "$api_code" == "000" || $rc -eq 28 || $rc -eq 18 ]]; then
+        [[ "$stack" == "6" && ( -z "$api_code" || "$api_code" == "000" ) && -z "$cc" && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        return
+    fi
+    if [[ "$api_code" == "429" ]]; then
+        write_media_res "$out" "limited" "$cc" "$mth"
+        return
+    fi
+    if [[ "$api_code" =~ ^(403|503)$ ]] && [[ "${api_body,,}" == *"just a moment..."* || "$api_body" == *"__cf_chl_"* || "$api_body" == *"/cdn-cgi/challenge-platform/"* ]]; then
+        write_media_res "$out" "captcha" "$cc" ""
+        return
+    fi
+    if [[ "$api_code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "$cc" ""
         return
     fi
     case "$cc" in
         CN) write_media_res "$out" "cn" "CN" ""; return ;;
         RU|BY|IR|KP|SY|CU) write_media_res "$out" "no" "$cc" ""; return ;;
     esac
-    if [[ "$api_code" == "401" || "$api_code" == "200" || "$api_code" == "400" ]]; then
+    if [[ "$api_code" == "200" ]] && jq -e 'type == "object" and (.data | type) == "array"' <<<"$api_body" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "$cc" "$mth"
-    elif [[ "$api_code" == "403" ]]; then
+    elif [[ "$api_code" == "401" || "$api_code" == "400" ]] && \
+         jq -e 'type == "object" and ((((.error | if type == "object" then (.message // .type // "") else (. // "") end) | tostring) + " " + ((.code // "") | tostring)) | ascii_downcase | (test("api[-_ ]?key|unauthorized|authentication|authorization|bearer|x-api-key|unauthenticated|missing credentials") and (test("unavailable|internal|gateway|timeout|50[0-9]|invalid parameter") | not)))' <<<"$api_body" >/dev/null 2>&1; then
+        write_media_res "$out" "yes" "$cc" "$mth"
+    elif [[ "$api_code" == "403" || "$api_code" == "451" ]]; then
         write_media_res "$out" "no" "$cc" ""
     else
-        write_media_res "$out" "limited" "$cc" "$mth"
+        write_media_res "$out" "bad" "$cc" ""
     fi
 }
 
@@ -3809,13 +5993,35 @@ extract_meta_ai_settings_query_id() {
     printf '%s' "$qid"
 }
 
-# Pure classifier for Meta AI unlock & Meta Geo probe (returns: st|reg|mth|ext)
-# Prefers real-browser POST /api/graphql (viewer.tosRegion / extensions.cause=geo_restricted)
-# over Twitterbot/1.0 homepage SSR, because crawler UAs bypass Meta's backend geo-restriction
-# check and can report isAllowed:true + tosRegion:ROW even on CN-tagged / geo-blocked IPs.
-classify_meta_ai_probe() {
-    local stack="$1" mth="$2" ig_cc="$3" gql_code="$4" gql_body="$5" ai_code="$6" ai_body="$7"
+# Extract Meta GeoIP country code
+extract_meta_geo_cc() {
+    local html="$1" geo_blocked="${2:-0}"
+    [[ -n "$html" ]] || return 0
+    local ads_cc="" def_cc=""
+    ads_cc=$(printf '%s' "$html" \
+        | grep -oE '"AdsCurrentUser",\[\],\{[^}]*"countryCode":"[A-Z]{2}"' \
+        | head -n 1 | grep -oE '[A-Z]{2}"$' | tr -d '"' || true)
+    def_cc=$(printf '%s' "$html" \
+        | grep -oE '"defaultCountry":"[A-Z]{2}"' \
+        | head -n 1 | grep -oE '[A-Z]{2}"$' | tr -d '"' || true)
+    if ((geo_blocked == 1)) && [[ -n "$def_cc" && "$def_cc" != "$ads_cc" ]]; then
+        case "$def_cc" in
+            CN|HK|MO|RU|BY|IR|KP|SY|CU|MM)
+                case "$ads_cc" in
+                    CN|HK|MO|RU|BY|IR|KP|SY|CU|MM) ;;
+                    *) printf '%s' "$def_cc"; return 0 ;;
+                esac ;;
+        esac
+    fi
+    printf '%s' "${ads_cc:-$def_cc}"
+}
 
+# Pure classifier for Meta AI unlock & Meta Geo probe (returns: st|reg|mth|ext)
+classify_meta_ai_probe() {
+    local stack="$1" mth="$2" fb_cc="$3" gql_code="$4" gql_body="$5" ai_code="$6" ai_body="$7" rc1="${8:-6}" rc2="${9:-6}"
+
+    ((rc1 == 28 || rc1 == 18)) && gql_code="000"
+    ((rc2 == 28 || rc2 == 18)) && ai_code="000"
     local gql_verdict="unknown" gql_tos_cc="" gql_cause="" gql_vtype="" gql_tos=""
     if [[ "$gql_code" == "429" ]]; then
         gql_verdict="limited"
@@ -3843,13 +6049,16 @@ classify_meta_ai_probe() {
         fi
     fi
 
-    local ssr_allowed="" ssr_tos_cc="" ssr_geo_blocked=0
-    if [[ -n "$ai_body" ]]; then
+    local ssr_allowed="" ssr_tos_cc="" ssr_geo_blocked=0 ssr_reason=""
+    if [[ "$ai_code" == "200" && -n "$ai_body" ]]; then
         ssr_allowed=$(printf '%s' "$ai_body" | grep -oE '\\?"isAllowed\\?":(true|false)' | head -n 1 | grep -oE '(true|false)' || true)
+        ssr_reason=$(printf '%s' "$ai_body" | grep -oE '\\?"blockReason\\?":\\?"[A-Za-z0-9_]+\\?"' | head -n 1 | sed -E 's/.*://; s/[\\"]//g' || true)
         ssr_tos_cc=$(printf '%s' "$ai_body" | grep -oE '\\?"isAllowed\\?":(true|false),\\?"blockReason\\?":[^,]+,\\?"tosRegion\\?":\\?"[A-Z]{2,3}\\?"' | head -n 1 | grep -oE '[A-Z]{2,3}\\?"$' | tr -d '\\"' || true)
         [[ "$ssr_tos_cc" == "UK" ]] && ssr_tos_cc="GB"
         [[ "$ssr_tos_cc" == "EU" || "$ssr_tos_cc" == "ROW" ]] && ssr_tos_cc=""
-        if [[ "$ssr_allowed" == "false" || "$ai_body" == *"AbraGeoBlockedErrorRoot"* || "${ai_body,,}" == *"not yet available in your country"* ]]; then
+        if [[ "$ai_body" == *"AbraGeoBlockedErrorRoot"* || "${ai_body,,}" == *"not yet available in your country"* ]]; then
+            ssr_geo_blocked=1
+        elif [[ "$ssr_allowed" == "false" ]] && ! [[ "${ssr_reason^^}" =~ ^(LOGIN_REQUIRED|AUTH_REQUIRED|UNAUTHENTICATED)$ ]]; then
             ssr_geo_blocked=1
         fi
     fi
@@ -3859,12 +6068,10 @@ classify_meta_ai_probe() {
     if [[ "$gql_verdict" == "allowed" ]]; then
         if [[ -n "$gql_tos_cc" ]]; then
             meta_cc="$gql_tos_cc"
-        elif [[ -n "$ig_cc" ]]; then
-            # Never stamp an unsupported/CN direct-IP Instagram country onto an unlocked Meta AI row
-            # (e.g. DNS-unlocked www.meta.ai over a CN/sanctioned egress IP)
-            case "$ig_cc" in
-                CN|MO|RU|BY|IR|KP|SY|CU) meta_cc="" ;;
-                *) meta_cc="$ig_cc" ;;
+        elif [[ -n "$fb_cc" ]]; then
+            case "$fb_cc" in
+                CN|MO|RU|BY|IR|KP|SY|CU|MM) meta_cc="" ;;
+                *) meta_cc="$fb_cc" ;;
             esac
         else
             meta_cc="$ssr_tos_cc"
@@ -3873,7 +6080,7 @@ classify_meta_ai_probe() {
         return 0
     fi
 
-    meta_cc="${ig_cc:-$tos_cc}"
+    meta_cc="${fb_cc:-$tos_cc}"
 
     if [[ "$gql_verdict" == "geo_blocked" ]]; then
         if [[ "$meta_cc" == "CN" ]]; then
@@ -3889,9 +6096,8 @@ classify_meta_ai_probe() {
         return 0
     fi
 
-    # Fallback when real-browser /api/graphql could not return a decisive verdict
     if [[ ( -z "$gql_code" || "$gql_code" == "000" ) && ( -z "$ai_code" || "$ai_code" == "000" ) ]]; then
-        if [[ "$stack" == "6" && -z "$meta_cc" ]]; then
+        if [[ "$stack" == "6" && -z "$meta_cc" && ( $rc1 -eq 6 || $rc1 -eq 7 ) && ( $rc2 -eq 6 || $rc2 -eq 7 ) ]]; then
             printf 'noipv6|||\n'
         else
             printf 'bad|%s||%s\n' "$meta_cc" "$meta_cc"
@@ -3908,21 +6114,20 @@ classify_meta_ai_probe() {
         return 0
     fi
 
-    # Never let crawler-UA SSR isAllowed:true override confirmed Meta GeoIP CN or sanctioned regions
     if [[ "$meta_cc" == "CN" ]]; then
         printf 'cn|CN||CN\n'
         return 0
     fi
     case "$meta_cc" in
-        MO|RU|BY|IR|KP|SY|CU)
+        MO|RU|BY|IR|KP|SY|CU|MM)
             printf 'no|%s||%s\n' "$meta_cc" "$meta_cc"
             return 0 ;;
     esac
 
-    if [[ "$ssr_allowed" == "true" ]]; then
+    if [[ "$ai_code" == "200" && "$ssr_allowed" == "true" ]]; then
         [[ -n "$ssr_tos_cc" ]] && meta_cc="$ssr_tos_cc"
         printf 'yes|%s|%s|%s\n' "$meta_cc" "$mth" "$meta_cc"
-    elif [[ "$ai_code" == "200" && ( "$ai_body" == *"KadabraRootContainer"* || "$ai_body" == *"AbraRoot"* ) ]]; then
+    elif [[ "$ai_code" == "200" && "$ssr_allowed" != "false" && ( "$ai_body" == *"KadabraRootContainer"* || "$ai_body" == *"AbraRoot"* ) ]]; then
         printf 'yes|%s|%s|%s\n' "$meta_cc" "$mth" "$meta_cc"
     elif [[ "$ai_code" == "403" || "$ai_code" == "451" || "$gql_code" == "403" || "$gql_code" == "451" ]]; then
         printf 'no|%s||%s\n' "$meta_cc" "$meta_cc"
@@ -3936,12 +6141,12 @@ classify_meta_ai_probe() {
 probe_ai_meta() {
     local stack="$1" out="$2"
     local mth
-    mth=$(check_dns_unlock_method "www.meta.ai")
+    mth=$(check_dns_unlock_method "www.meta.ai" "$stack")
     local default_qid="d5ff0463f8b75bb1fef52160099fcd8c"
-    local gql_f="${out}.gql" ai_f="${out}.ai" ig_f="${out}.ig"
+    local gql_f="${out}.gql" ai_f="${out}.ai" fb_f="${out}.fb" rc1_f="${out}.rc1" rc2_f="${out}.rc2"
 
     _fetch_meta_ai_graphql() {
-        local qid="$1" dst="$2"
+        local qid="$1" dst="$2" rcf="${3:-}" rc=0
         curl_s "$stack" "https://www.meta.ai/api/graphql" -sS --max-time 10 -A "$UA_CHROME" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json" \
@@ -3952,37 +6157,37 @@ probe_ai_meta() {
             -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
             -H "Sec-Fetch-Dest: empty" -H "Sec-Fetch-Mode: cors" -H "Sec-Fetch-Site: same-origin" \
             -d "{\"doc_id\":\"${qid}\",\"variables\":{}}" \
-            -w "\n%{http_code}" >"$dst" 2>/dev/null || true
+            -w "\n%{http_code}" >"$dst" 2>/dev/null || rc=$?
+        [[ -n "$rcf" ]] && printf '%d' "$rc" >"$rcf"
+        return 0
     }
 
     (
-        _fetch_meta_ai_graphql "$default_qid" "$gql_f"
+        _fetch_meta_ai_graphql "$default_qid" "$gql_f" "$rc1_f"
     ) &
     (
+        local rc=0
         curl_s "$stack" "https://www.meta.ai/" -sSL --max-time 10 -A "Twitterbot/1.0" \
             -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
             -H "Accept-Language: en-US,en;q=0.9" \
-            -w "\n%{http_code}" >"$ai_f" 2>/dev/null || true
+            -w "\n%{http_code}" >"$ai_f" 2>/dev/null || rc=$?
+        printf '%d' "$rc" >"$rc2_f"
     ) &
     (
-        curl_s "$stack" "https://www.instagram.com/" -sSL --max-time 10 -A "$UA_CHROME" \
+        curl_s "$stack" "https://www.facebook.com/ads/library/" -sSL --compressed --max-time 10 \
+            -A "facebookexternalhit/1.1" \
             -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
-            -H "Accept-Language: en-US,en;q=0.9" \
-            -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Full-Version-List: $SEC_CH_UA_FULL_VERSION_LIST" \
-            -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-            -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" >"$ig_f" 2>/dev/null || true
+            -H "Accept-Language: en-US,en;q=0.9" >"$fb_f" 2>/dev/null || true
     ) &
     wait
 
-    local gql_resp="" resp="" ig_body="" gql_code="" gql_body="" code="" body="" ig_cc=""
+    local gql_resp="" resp="" fb_body="" gql_code="" gql_body="" code="" body="" fb_cc="" rc1=0 rc2=0
     [[ -f "$gql_f" ]] && gql_resp=$(cat "$gql_f")
     [[ -f "$ai_f" ]] && resp=$(cat "$ai_f")
-    [[ -f "$ig_f" ]] && ig_body=$(cat "$ig_f")
-    rm -f "$gql_f" "$ai_f" "$ig_f"
-
-    if [[ -n "$ig_body" ]]; then
-        ig_cc=$(printf '%s' "$ig_body" | sed -n 's/.*"PolarisSiteData",\[\],{[^}]*"country_code":"\([A-Z]\{2\}\)".*/\1/p' | head -n 1)
-    fi
+    [[ -f "$fb_f" ]] && fb_body=$(cat "$fb_f")
+    [[ -f "$rc1_f" ]] && rc1=$(cat "$rc1_f")
+    [[ -f "$rc2_f" ]] && rc2=$(cat "$rc2_f")
+    rm -f "$gql_f" "$ai_f" "$fb_f" "$rc1_f" "$rc2_f"
 
     if [[ -n "$resp" ]]; then
         code=$(printf '%s' "$resp" | tail -n 1 | tr -d '\r')
@@ -4012,8 +6217,15 @@ probe_ai_meta() {
         fi
     fi
 
+    local is_gql_blk=0
+    if [[ "${gql_body,,}" == *"geo_restricted"* || "${gql_body,,}" == *"geo_blocked"* || \
+          "${gql_body,,}" == *"country_blocked"* || "${gql_body,,}" == *"region_blocked"* ]]; then
+        is_gql_blk=1
+    fi
+    fb_cc=$(extract_meta_geo_cc "$fb_body" "$is_gql_blk")
+
     local verdict="" st="" reg="" out_mth="" ext=""
-    verdict=$(classify_meta_ai_probe "$stack" "$mth" "$ig_cc" "$gql_code" "$gql_body" "$code" "$body")
+    verdict=$(classify_meta_ai_probe "$stack" "$mth" "$fb_cc" "$gql_code" "$gql_body" "$code" "$body" "$rc1" "$rc2")
     IFS='|' read -r st reg out_mth ext <<<"$verdict"
     write_media_res "$out" "$st" "$reg" "$out_mth" "$ext"
 }
@@ -4043,6 +6255,8 @@ extract_last_http_headers() {
 }
 
 # Pure classifier for passive Google Search HTTP response (status|reg|detail)
+# Avoids false positives from minified JS containing indexOf("/sorry/index") on 200 pages,
+# and rejects unverified 301/302 redirects (e.g. consent.google.com, google.cn, captive portals).
 classify_google_web_response() {
     local code="${1:-000}" hdr_f="$2" body_f="$3"
     local last_hdr="" loc_hdr="" sorry_hdr=0 reg=""
@@ -4068,13 +6282,17 @@ classify_google_web_response() {
     [[ "$reg" =~ ^(ZZ|XX|EU|AP)$ ]] && reg=""
 
     local loc_lc="${loc_hdr,,}"
-    if [[ "$code" == "429" || $sorry_hdr -eq 1 || "$loc_lc" == *"/sorry/"* || "$loc_lc" == *"/sorry?"* ]] || \
+    if [[ $sorry_hdr -eq 1 || "$loc_lc" == *"/sorry/"* || "$loc_lc" == *"/sorry?"* ]] || \
        { [[ -s "$body_f" ]] && grep -qiE 'id="captcha-form"|class="g-recaptcha"|action="[^"]*/sorry/|unusual traffic from your computer|<title>[[:space:]]*Sorry\.\.\.' "$body_f" 2>/dev/null; }; then
         printf 'captcha|%s|google_sorry\n' "$reg"
         return 0
     fi
+    if [[ "$code" == "429" ]]; then
+        printf 'limited|%s|http_429\n' "$reg"
+        return 0
+    fi
 
-    if [[ "$loc_lc" =~ ^https?://([^/]+\.)?(google\.cn|g\.cn)(/|\?|$) ]] || \
+    if [[ "$loc_lc" =~ ^https?://([^/]+\.)?(google\.cn|g\.cn)(/|\?|$) || "$loc_lc" == *"pref=hkredirect"* ]] || \
        { [[ "$code" != "200" && -s "$body_f" ]] && grep -qiF 'www.google.cn' "$body_f" 2>/dev/null; }; then
         printf 'cn|CN|google_cn\n'
         return 0
@@ -4098,10 +6316,15 @@ classify_google_web_response() {
         return 0
     fi
 
-    if [[ "$code" == "200" && -s "$body_f" ]] && \
-       grep -qiE '<title>[^<]*Google|httpservice/retry/enablejs|name="q"|id="search"' "$body_f" 2>/dev/null; then
-        printf 'pass|%s|http_200\n' "$reg"
-        return 0
+    if [[ "$code" == "200" && -s "$body_f" ]]; then
+        if grep -qiE '<title>[[:space:]]*Sign in([[:space:]]*-[[:space:]]*Google Accounts)?[[:space:]]*</title>|accounts\.google\.com/ServiceLogin' "$body_f" 2>/dev/null; then
+            printf 'bad|%s|google_login\n' "$reg"
+            return 0
+        fi
+        if grep -qiE '<title>[^<]*Google|httpservice/retry/enablejs|name="q"|id="search"' "$body_f" 2>/dev/null; then
+            printf 'pass|%s|http_200\n' "$reg"
+            return 0
+        fi
     fi
 
     printf 'bad|%s|http_%s\n' "$reg" "${code:-000}"
@@ -4131,9 +6354,15 @@ probe_web_google_search() {
         -b "$g_cookies" \
         -w "%{http_code}" 2>/dev/null) || rc=$?
 
+    if ((rc == 28 || rc == 18)); then
+        rm -f "$hdr_f" "$body_f"
+        write_media_res "$out" "bad" "" "" "http_timeout"
+        return 0
+    fi
     local st="" reg="" det=""
     IFS='|' read -r st reg det <<<"$(classify_google_web_response "$code" "$hdr_f" "$body_f")"
 
+    # Follow at most one same-origin canonical search redirect (never solving challenges)
     if [[ "$st" == "redir" && -n "$det" ]]; then
         local next_url="$det"
         [[ "$next_url" == /* ]] && next_url="https://www.google.com${next_url}"
@@ -4154,9 +6383,13 @@ probe_web_google_search() {
             -H "Sec-Fetch-User: ?1" \
             -b "$g_cookies" \
             -w "%{http_code}" 2>/dev/null) || rc=$?
-        local reg2=""
-        IFS='|' read -r st reg2 det <<<"$(classify_google_web_response "$code" "$hdr_f" "$body_f")"
-        [[ -n "$reg2" ]] && reg="$reg2"
+        if ((rc == 28 || rc == 18)); then
+            st="bad"; det="http_timeout"
+        else
+            local reg2=""
+            IFS='|' read -r st reg2 det <<<"$(classify_google_web_response "$code" "$hdr_f" "$body_f")"
+            [[ -n "$reg2" ]] && reg="$reg2"
+        fi
     fi
     rm -f "$hdr_f" "$body_f"
 
@@ -4222,18 +6455,24 @@ classify_cf_waf_response() {
 aggregate_cf_waf_quorum() {
     local cf_loc="$1" cf_colo="$2"
     shift 2
-    local n_pass=0 n_chal=0 n_blk=0 n_hit=0 item v c _
+    local n_total=$# n_pass=0 n_chal=0 n_blk=0 n_hit=0 item v c _
     for item in "$@"; do
         [[ -z "$item" ]] && continue
         IFS='|' read -r v c _ <<<"$item"
         [[ -z "$cf_colo" && -n "$c" ]] && cf_colo="$c"
         case "$v" in
-            pass)      ((n_pass++)) ;;
-            challenge) ((n_chal++)) ;;
-            block)     ((n_blk++)) ;;
+            pass)      ((++n_pass)) ;;
+            challenge) ((++n_chal)) ;;
+            block)     ((++n_blk)) ;;
         esac
     done
     n_hit=$((n_chal + n_blk))
+
+    # On 5-zone probes, a single responding zone with 4 transport errors lacks multi-site quorum
+    if ((n_total >= 4 && (n_pass + n_hit) < 2)); then
+        printf 'bad|||insufficient_quorum\n'
+        return 0
+    fi
 
     if ((n_hit >= 2)); then
         if ((n_blk > n_chal)); then
@@ -4303,7 +6542,11 @@ probe_web_cloudflare_edge() {
                 -H "Sec-Fetch-Site: none" \
                 -H "Sec-Fetch-User: ?1" \
                 -w "%{http_code}" 2>/dev/null) || t_rc=$?
-            printf '%s|%d\n' "$(classify_cf_waf_response "$t_code" "$h_f" "$b_f")" "$t_rc" >"$r_f"
+            if ((t_rc == 28 || t_rc == 18)); then
+                printf 'err||http_timeout|%d\n' "$t_rc" >"$r_f"
+            else
+                printf '%s|%d\n' "$(classify_cf_waf_response "$t_code" "$h_f" "$b_f")" "$t_rc" >"$r_f"
+            fi
             rm -f "$h_f" "$b_f"
         ) &
     done
@@ -4324,7 +6567,7 @@ probe_web_cloudflare_edge() {
             local v_part c_part d_part rc_part
             IFS='|' read -r v_part c_part d_part rc_part <"$r_f"
             verdicts+=("${v_part}|${c_part}|${d_part}")
-            [[ "$rc_part" =~ ^(6|7)$ ]] && ((unreach6_fails++))
+            [[ "$rc_part" =~ ^(6|7)$ ]] && ((++unreach6_fails))
             rm -f "$r_f"
         fi
     done
@@ -4340,25 +6583,35 @@ probe_web_cloudflare_edge() {
 
 probe_web_wikipedia_block() {
     local stack="$1" ip="$2" out="$3"
-    local resp=""
-    resp=$(curl_s "$stack" "https://en.wikipedia.org/w/api.php?action=query&list=blocks|globalblocks&bkip=${ip}&bgip=${ip}&bgprop=target|reason|range&format=json" \
-        -fsS --max-time 7 -A "$UA_PASTE" 2>/dev/null || true)
-    if [[ -z "$resp" ]] || ! jq -e '.query' >/dev/null 2>&1 <<<"$resp"; then
-        resp=$(curl_aux -fsS --max-time 7 -A "$UA_PASTE" \
-            "https://en.wikipedia.org/w/api.php?action=query&list=blocks|globalblocks&bkip=${ip}&bgip=${ip}&bgprop=target|reason|range&format=json" 2>/dev/null || true)
-    fi
-    if [[ -z "$resp" ]] || ! jq -e '.query' >/dev/null 2>&1 <<<"$resp"; then
+    local wiki_url="https://en.wikipedia.org/w/api.php?action=query&list=blocks%7Cglobalblocks&bkip=${ip}&bgip=${ip}&bgprop=target%7Creason%7Crange&format=json"
+    local resp="" rc=0
+    resp=$(curl_s "$stack" "$wiki_url" \
+        -fsS --max-time 7 -A "$UA_PASTE" 2>/dev/null) || rc=$?
+    if ((rc == 28 || rc == 18)); then
         write_media_res "$out" "bad" "" "" ""
         return 0
     fi
-    local blk_cnt=0 reason=""
+    if [[ -z "$resp" ]] || ! jq -e '(.query.blocks | type == "array") and (.query.globalblocks | type == "array") and (.query.blocks | all(type == "object")) and (.query.globalblocks | all(type == "object"))' >/dev/null 2>&1 <<<"$resp"; then
+        local rc_aux=0
+        resp=$(curl_q ${USE_NIC:+--interface "$USE_NIC"} -fsS --max-time 7 -A "$UA_PASTE" \
+            "$wiki_url" 2>/dev/null) || rc_aux=$?
+        ((rc_aux == 28 || rc_aux == 18)) && resp=""
+    fi
+    if [[ -z "$resp" ]] || ! jq -e '(.query.blocks | type == "array") and (.query.globalblocks | type == "array") and (.query.blocks | all(type == "object")) and (.query.globalblocks | all(type == "object"))' >/dev/null 2>&1 <<<"$resp"; then
+        [[ "$stack" == "6" && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" "" || write_media_res "$out" "bad" "" "" ""
+        return 0
+    fi
+    local blk_cnt="" reason=""
     IFS=$'\t' read -r blk_cnt reason < <(
         jq -r '[
-            ((.query.blocks // [] | length) + (.query.globalblocks // [] | length)),
+            ((.query.blocks | length) + (.query.globalblocks | length)),
             ((.query.globalblocks[0].reason // .query.blocks[0].reason // "") | gsub("[\r\n|\t]"; " "))
-        ] | @tsv' <<<"$resp" 2>/dev/null || echo "0"
+        ] | @tsv' <<<"$resp" 2>/dev/null || echo ""
     )
-    if [[ "$blk_cnt" =~ ^[0-9]+$ ]] && ((blk_cnt > 0)); then
+    if [[ ! "$blk_cnt" =~ ^[0-9]+$ ]]; then
+        write_media_res "$out" "bad" "" "" ""
+    elif ((blk_cnt > 0)); then
+        reason=$(mask_inline_ips "$reason")
         write_media_res "$out" "ro_edit" "" "" "${reason:0:64}"
     else
         write_media_res "$out" "pass" "" "" "unblocked"
@@ -4369,44 +6622,107 @@ probe_web_wikipedia_block() {
 # Stage 3: Smart Regional Streaming Unlock Probes (Repaired & Curated)
 # ==============================================================================
 
+reg_fetch() {
+    local stack="$1" url="$2"
+    shift 2
+    REG_CODE="000"
+    REG_URL=""
+    REG_BODY=""
+    REG_RC=0
+    local raw="" meta=""
+    raw=$(curl_s "$stack" "$url" -sS --max-time 8 -A "$UA_CHROME" "$@" \
+        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || REG_RC=$?
+    meta=$(printf '%s\n' "$raw" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
+    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
+        REG_CODE="${BASH_REMATCH[1]}"
+        REG_URL="${BASH_REMATCH[2]}"
+    fi
+    REG_BODY=$(printf '%s' "$raw" | sed '/^_META_:/d')
+}
+
+reg_guard_http() {
+    local stack="$1" out="$2" allow_3xx="${3:-0}"
+    if ((REG_RC == 28 || REG_RC == 18)); then
+        write_media_res "$out" "bad" "" ""
+        return 0
+    fi
+    if [[ -z "$REG_CODE" || "$REG_CODE" == "000" ]]; then
+        if [[ "$stack" == "6" && ( $REG_RC -eq 6 || $REG_RC -eq 7 ) ]]; then
+            write_media_res "$out" "noipv6" "" ""
+        else
+            write_media_res "$out" "bad" "" ""
+        fi
+        return 0
+    fi
+    if [[ "$REG_CODE" == "429" ]]; then
+        write_media_res "$out" "limited" "" ""
+        return 0
+    fi
+    if [[ "$REG_CODE" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "" ""
+        return 0
+    fi
+    if ((allow_3xx == 0)) && [[ "$REG_CODE" =~ ^30[0-9]$ ]]; then
+        write_media_res "$out" "bad" "" ""
+        return 0
+    fi
+    return 1
+}
+
+reg_url_on_domain() {
+    local dom_re="$1" u="${REG_URL,,}"
+    [[ -z "$u" ]] && return 0
+    [[ "$u" =~ ^https?://([^/?#]+\.)?(${dom_re})([/:?#]|$) ]]
+}
+
+reg_is_generic_html() {
+    local u="${REG_URL,,}" bl="${REG_BODY,,}"
+    [[ "$bl" == "<html>maintenance</html>" || "$bl" == *"website temporarily unavailable"* || "$bl" == *"service temporarily unavailable"* ]] && return 0
+    if [[ "$u" =~ /(login|signin)(/|\?|$) && "$u" != *"myvideo.net.tw/login"* && "$u" != *"id.hulu.jp"* ]]; then
+        return 0
+    fi
+    if [[ "$u" != *"myvideo.net.tw/login"* && "$u" != *"id.hulu.jp"* ]] && \
+       grep -qiE '<input[^>]*type[[:space:]]*=[[:space:]]*["'\'']?password["'\''[:space:]/>]' <<<"$REG_BODY"; then
+        return 0
+    fi
+    grep -qiE '<title>[^<]*(Maintenance|Service Unavailable|Temporarily Unavailable|Error Page|50[0-9] |404 )[^<]*</title>' <<<"$REG_BODY" && return 0
+    grep -qiE '(<title>|<title>[^<]*[^A-Za-z])(Sign[[:space:]-]*in|Log[[:space:]-]*in)(</title>|[^A-Za-z<][^<]*</title>)' <<<"$REG_BODY" && return 0
+    return 1
+}
+
 probe_reg_hbomax() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.max.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.max.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp code
-    resp=$(curl_s "$stack" "https://www.max.com/" -sLi --max-time 10 -A "$UA_CHROME" -w "\n_CODE_:%{http_code}|_URL_:%{url_effective}" 2>/dev/null || true)
-    code=$(printf '%s' "$resp" | sed -n 's/^_CODE_:\([0-9]*\)|.*/\1/p' | tail -n 1)
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    local reg
-    reg=$(printf '%s' "$resp" | grep -oE 'countryCode=[A-Z]{2}' | head -n 1 | cut -d= -f2 || true)
-    if [[ "$resp" == *"geo-availability"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 reg=""
+    reg_fetch "$stack" "https://www.max.com/" -Li --max-time 10
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "max\.com|hbomax\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    reg=$(printf '%s' "$REG_BODY" | grep -oE 'countryCode=[A-Z]{2}' | head -n 1 | cut -d= -f2 || true)
+    if [[ "$REG_URL" == *"geo-availability"* || "$REG_BODY" == *"geo-availability"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ -n "$reg" && "$code" == "200" ]]; then
+    elif [[ -n "$reg" && "$REG_CODE" == "200" ]]; then
         write_media_res "$out" "yes" "$reg" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_peacock() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.peacocktv.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.peacocktv.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local res code url
-    res=$(curl_s "$stack" "https://www.peacocktv.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"unavailable"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.peacocktv.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "peacocktv\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"unavailable"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"peacock"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "US" ""
     else
         write_media_res "$out" "bad" "" ""
@@ -4415,22 +6731,18 @@ probe_reg_peacock() {
 
 probe_reg_paramount() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.paramountplus.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.paramountplus.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local res code url
-    res=$(curl_s "$stack" "https://www.paramountplus.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    local seg
-    seg=$(awk -F'/' '{print toupper($4)}' <<<"$url")
-    if [[ "$seg" == "INTL" || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 seg=""
+    reg_fetch "$stack" "https://www.paramountplus.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "paramountplus\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    seg=$(awk -F'/' '{print toupper($4)}' <<<"$REG_URL")
+    if [[ "$seg" == "INTL" || "${REG_URL,,}" == *"intl"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"paramount"* ]] && ! reg_is_generic_html; then
         [[ ${#seg} -ne 2 ]] && seg="US"
         write_media_res "$out" "yes" "$seg" ""
     else
@@ -4440,551 +6752,547 @@ probe_reg_paramount() {
 
 probe_reg_hulu_us() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.hulu.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.hulu.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp meta code="" url="" body rc=0
-    resp=$(curl_s "$stack" "https://www.hulu.com/welcome" -sSL --compressed --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.hulu.com/welcome" -L --compressed \
         -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
         -H "Accept-Language: en-US,en;q=0.9" \
         -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Full-Version-List: $SEC_CH_UA_FULL_VERSION_LIST" \
         -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
-        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null) || rc=$?
-    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r')
-    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
-        code="${BASH_REMATCH[1]}"
-        url="${BASH_REMATCH[2]}"
-    fi
-    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" && $rc -eq 6 ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"disneyplus.com"* || "$code" == "403" || "$code" == "451" || "$body" == *"Hulu is available only in the U.S."* || "$body" == *"Reference #"* ]]; then
+        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_URL,,}" == *"disneyplus.com"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" || "$REG_BODY" == *"Hulu is available only in the U.S."* || "$REG_BODY" == *"Reference #"* ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]] && [[ "$body" == *"hulustream"* || "$body" == *"Disney+"* || "$body" == *"Free Trial"* ]]; then
+    elif reg_url_on_domain "hulu\.com" && [[ "$REG_CODE" == "200" ]] && [[ "$REG_BODY" == *"hulustream"* || "$REG_BODY" == *"Disney+"* || "$REG_BODY" == *"Free Trial"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "US" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_fubo() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "api.fubo.tv")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "api.fubo.tv")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp
-    resp=$(curl_s "$stack" "https://api.fubo.tv/v3/location" -sS --max-time 8 -A "$UA_CHROME" \
-        -H "origin: https://www.fubo.tv" -H "referer: https://www.fubo.tv/" 2>/dev/null || true)
-    if [[ -z "$resp" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    local cc allowed
-    cc=$(jq -r '.country_code2 // empty' <<<"$resp" 2>/dev/null || true)
-    allowed=$(jq -r 'if .network_allowed == null then "" else (.network_allowed|tostring) end' <<<"$resp" 2>/dev/null || true)
-    if [[ "$resp" == *"NO_SERVICE_IN_COUNTRY"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc="" allowed=""
+    reg_fetch "$stack" "https://api.fubo.tv/v3/location" \
+        -H "origin: https://www.fubo.tv" -H "referer: https://www.fubo.tv/"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"NO_SERVICE_IN_COUNTRY"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
+    if [[ "$REG_CODE" != "200" ]] || ! jq -e 'type == "object" and has("country_code2")' <<<"$REG_BODY" >/dev/null 2>&1; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    cc=$(jq -r '.country_code2 // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    allowed=$(jq -r 'if .network_allowed == null then "" else (.network_allowed|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
     case "$cc" in
         US|CA|ES|FR)
             if [[ "$allowed" == "false" ]]; then
                 write_media_res "$out" "idc" "$cc" ""
-            else
+            elif [[ "$allowed" == "true" ]]; then
                 write_media_res "$out" "yes" "$cc" ""
+            else
+                write_media_res "$out" "bad" "" ""
             fi
             ;;
-        *)
+        [A-Z][A-Z])
             write_media_res "$out" "no" "" ""
+            ;;
+        *)
+            write_media_res "$out" "bad" "" ""
             ;;
     esac
 }
 
 probe_reg_tubi() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "tubitv.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "tubitv.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp meta code="" url="" body cc
-    resp=$(curl_s "$stack" "https://tubitv.com/" -sSL --compressed --max-time 8 -A "$UA_CHROME" \
-        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null || true)
-    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
-    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
-        code="${BASH_REMATCH[1]}"
-        url="${BASH_REMATCH[2]}"
-    fi
-    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"gdpr.tubi.tv"* || "$url" == *"unavailable"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc=""
+    reg_fetch "$stack" "https://tubitv.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_URL,,}" == *"gdpr.tubi.tv"* || "${REG_URL,,}" == *"unavailable"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
-        cc=$(printf '%s' "$body" | grep -oE '"country":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+        return
+    fi
+    reg_url_on_domain "tubitv\.com|tubi\.tv" || { write_media_res "$out" "bad" "" ""; return; }
+    cc=$(printf '%s' "$REG_BODY" | grep -oE '"country":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+    if [[ "$REG_CODE" == "200" ]] && [[ -n "$cc" || "${REG_BODY,,}" == *"tubitv"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "${cc:-US}" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_sling() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.sling.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.sling.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local res code url
-    res=$(curl_s "$stack" "https://www.sling.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"geo-block"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.sling.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "sling\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"geo-block"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"sling"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "US" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 # JP Regional Checks
 probe_reg_abema() {
     local stack="$1" out="$2"
-    local resp
-    resp=$(curl_s "$stack" "https://api.abema.io/v1/ip/check?device=android" -sSL --max-time 8 -A "$UA_ANDROID" 2>/dev/null || true)
-    if [[ -z "$resp" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    if [[ "$resp" == *"anonymous_ip"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc="" anon=""
+    reg_fetch "$stack" "https://api.abema.io/v1/ip/check?device=android" -L -A "$UA_ANDROID"
+    reg_guard_http "$stack" "$out" && return
+    anon=$(jq -r 'if .anonymous_ip == true then "true" elif ((.error // .message // "") | tostring | ascii_downcase | contains("anonymous_ip")) then "true" else "" end' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$anon" == "true" || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
-    local cc
-    cc=$(jq -r '.isoCountryCode // empty' <<<"$resp" 2>/dev/null || true)
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    cc=$(jq -r '.isoCountryCode // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ "$cc" == "JP" ]]; then
         write_media_res "$out" "yes" "JP" ""
-    elif [[ -n "$cc" ]]; then
+    elif [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
         write_media_res "$out" "limited" "$cc" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_dmmtv() {
     local stack="$1" out="$2"
-    local resp
-    resp=$(curl_s "$stack" "https://api.beacon.dmm.com/v1/streaming/start" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 blk="" bst=""
+    reg_fetch "$stack" "https://api.beacon.dmm.com/v1/streaming/start" \
         -X POST -H "Content-Type: application/json" \
-        -d '{"player_name":"dmmtv_browser","player_version":"0.0.0","content_type_detail":"VOD_SVOD","content_id":"11uvjcm4fw2wdu7drtd1epnvz","purchase_product_id":null}' 2>/dev/null || true)
-    if [[ -z "$resp" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$resp" == *"FOREIGN"* ]]; then
+        -d '{"player_name":"dmmtv_browser","player_version":"0.0.0","content_type_detail":"VOD_SVOD","content_id":"11uvjcm4fw2wdu7drtd1epnvz","purchase_product_id":null}'
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$resp" == *"UNAUTHORIZED"* ]]; then
+        return
+    fi
+    if ! jq -e 'type == "object"' <<<"$REG_BODY" >/dev/null 2>&1; then
+        write_media_res "$out" "bad" "" ""
+        return
+    fi
+    blk=$(jq -r 'if .is_blocked == null then "" else (.is_blocked|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
+    bst=$(jq -r '.block_status // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$bst" == *"FOREIGN"* || "$REG_BODY" == *'"FOREIGN"'* ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" ]] && [[ "$blk" == "false" || "$bst" == "NONE" ]]; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_hulujp() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "id.hulu.jp")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "id.hulu.jp")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp meta code="" url="" body
-    resp=$(curl_s "$stack" "https://id.hulu.jp/" -sSL --compressed --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://id.hulu.jp/" -L --compressed \
         -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" \
         -H "Accept-Language: ja,en-US;q=0.9,en;q=0.8" \
         -H "Sec-CH-UA: $SEC_CH_UA" -H "Sec-CH-UA-Full-Version-List: $SEC_CH_UA_FULL_VERSION_LIST" \
         -H "Sec-CH-UA-Mobile: ?0" -H 'Sec-CH-UA-Platform: "Windows"' \
-        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none" \
-        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null || true)
-    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
-    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
-        code="${BASH_REMATCH[1]}"
-        url="${BASH_REMATCH[2]}"
-    fi
-    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"restrict"* || "$code" == "403" || "$code" == "451" || "$body" == *"ご利用いただけません"* || "$body" == *"Reference #"* ]]; then
+        -H "Sec-Fetch-Dest: document" -H "Sec-Fetch-Mode: navigate" -H "Sec-Fetch-Site: none"
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "id\.hulu\.jp" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"restrict"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" || "$REG_BODY" == *"ご利用いただけません"* || "$REG_BODY" == *"海外からはご利用"* || "$REG_BODY" == *"Reference #"* || "${REG_BODY,,}" == *"not available in your region"* ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" && "${body,,}" == *"hulu"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && [[ "${REG_BODY,,}" == *"hulu"* || "${REG_BODY,,}" == *"hjholdings"* || "$REG_BODY" == *"ログイン"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_tver() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "platform-api.tver.jp")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "platform-api.tver.jp")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local r1 uid tok r2 ep r3 proj vref mid sinfo skey target_id r5
-    r1=$(curl_s "$stack" "https://platform-api.tver.jp/v2/api/platform_users/browser/create" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 uid="" tok="" ep="" proj="" vref="" mid="" skey="" target_id=""
+    reg_fetch "$stack" "https://platform-api.tver.jp/v2/api/platform_users/browser/create" \
         -H "content-type: application/x-www-form-urlencoded" -H "origin: https://s.tver.jp" -H "referer: https://s.tver.jp/" \
-        --data-raw "device_type=pc" 2>/dev/null || true)
-    uid=$(jq -r '.result.platform_uid // empty' <<<"$r1" 2>/dev/null || true)
-    tok=$(jq -r '.result.platform_token // empty' <<<"$r1" 2>/dev/null || true)
+        --data-raw "device_type=pc"
+    reg_guard_http "$stack" "$out" && return
+    uid=$(jq -r '.result.platform_uid // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    tok=$(jq -r '.result.platform_token // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ -z "$uid" || -z "$tok" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    r2=$(curl_s "$stack" "https://platform-api.tver.jp/service/api/v1/callNewerDetail/drama?platform_uid=${uid}&platform_token=${tok}" \
-        -sS --max-time 8 -A "$UA_CHROME" -H "origin: https://tver.jp" -H "referer: https://tver.jp/" -H "x-tver-platform-type: web" 2>/dev/null || true)
-    ep=$(jq -r '.result.contents.contents[0].content.id // empty' <<<"$r2" 2>/dev/null || true)
-    if [[ -z "$ep" ]]; then
-        ep=$(jq -r '.. | objects | select(.type? == "episode") | .content.id? // empty' <<<"$r2" 2>/dev/null | grep -E '^ep[a-z0-9]+' | head -n 1 || true)
-    fi
-    if [[ -z "$ep" ]]; then
         write_media_res "$out" "bad" "" ""
         return
     fi
-    r3=$(curl_s "$stack" "https://statics.tver.jp/content/episode/${ep}.json" -sS --max-time 6 -A "$UA_CHROME" -H "referer: https://tver.jp/" 2>/dev/null || true)
-    proj=$(jq -r '.streaks.projectID // empty' <<<"$r3" 2>/dev/null || true)
-    vref=$(jq -r '.streaks.videoRefID // empty' <<<"$r3" 2>/dev/null || true)
-    mid=$(jq -r '.streaks.mediaID // empty' <<<"$r3" 2>/dev/null || true)
+    reg_fetch "$stack" "https://platform-api.tver.jp/service/api/v1/callNewerDetail/drama?platform_uid=${uid}&platform_token=${tok}" \
+        -H "origin: https://tver.jp" -H "referer: https://tver.jp/" -H "x-tver-platform-type: web"
+    reg_guard_http "$stack" "$out" && return
+    ep=$(jq -r '.result.contents.contents[0].content.id // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ -z "$ep" ]]; then
+        ep=$(jq -r '.. | objects | select(.type? == "episode") | .content.id? // empty' <<<"$REG_BODY" 2>/dev/null | grep -E '^ep[a-z0-9]+' | head -n 1 || true)
+    fi
+    [[ -n "$ep" ]] || { write_media_res "$out" "bad" "" ""; return; }
+
+    reg_fetch "$stack" "https://statics.tver.jp/content/episode/${ep}.json" --max-time 6 -H "referer: https://tver.jp/"
+    reg_guard_http "$stack" "$out" && return
+    proj=$(jq -r '.streaks.projectID // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    vref=$(jq -r '.streaks.videoRefID // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    mid=$(jq -r '.streaks.mediaID // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ -z "$proj" || ( -z "$vref" && -z "$mid" ) ]]; then
         write_media_res "$out" "bad" "" ""
         return
     fi
-    sinfo=$(curl_s "$stack" "https://player.tver.jp/player/streaks_info_v2.json" -sS --max-time 6 -A "$UA_CHROME" -H "referer: https://tver.jp/" 2>/dev/null || true)
-    skey=$(jq -r --arg p "$proj" '.[$p].api_key.key01 // empty' <<<"$sinfo" 2>/dev/null || true)
-    if [[ -z "$skey" ]]; then
-        write_media_res "$out" "bad" "" ""
-        return
-    fi
+    reg_fetch "$stack" "https://player.tver.jp/player/streaks_info_v2.json" --max-time 6 -H "referer: https://tver.jp/"
+    reg_guard_http "$stack" "$out" && return
+    skey=$(jq -r --arg p "$proj" '.[$p].api_key.key01 // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    [[ -n "$skey" ]] || { write_media_res "$out" "bad" "" ""; return; }
+
     if [[ -n "$vref" ]]; then
         [[ "$vref" == ref:* ]] && target_id="$vref" || target_id="ref:${vref}"
     else
         target_id="$mid"
     fi
-    r5=$(curl_s "$stack" "https://playback.api.streaks.jp/v1/projects/${proj}/medias/${target_id}" -sS --max-time 8 -A "$UA_CHROME" \
-        -H "X-Streaks-Api-Key: ${skey}" -H "Origin: https://tver.jp" -H "Referer: https://tver.jp/" 2>/dev/null || true)
-    if [[ -z "$r5" ]]; then
-        write_media_res "$out" "bad" "" ""
-    elif [[ "$r5" == *"GEO_RESTRICTED"* || "$r5" == *"COUNTRY_NOT_ALLOWED"* ]]; then
+    reg_fetch "$stack" "https://playback.api.streaks.jp/v1/projects/${proj}/medias/${target_id}" \
+        -H "X-Streaks-Api-Key: ${skey}" -H "Origin: https://tver.jp" -H "Referer: https://tver.jp/"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"GEO_RESTRICTED"* || "$REG_BODY" == *"COUNTRY_NOT_ALLOWED"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$r5" == *'"sources"'* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '(.sources | type == "array") and (.sources | length > 0)' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_niconico() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.nicovideo.jp")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.nicovideo.jp")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local body
-    body=$(curl_s "$stack" "https://www.nicovideo.jp/watch/so23017073" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"DOMESTIC_VIDEO"* || "$body" == *"FORBIDDEN"* || "$body" == *"同じ地域"* || "$body" == *"notAllowedCountry"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.nicovideo.jp/watch/so23017073" -L
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "nicovideo\.jp" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "$REG_BODY" == *"DOMESTIC_VIDEO"* || "$REG_BODY" == *"FORBIDDEN"* || "$REG_BODY" == *"同じ地域"* || "$REG_BODY" == *"notAllowedCountry"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"accessRightKey"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && grep -qE '(&quot;|")accessRightKey(&quot;|")[[:space:]]*:[[:space:]]*(&quot;|")[A-Za-z0-9._-]+' <<<"$REG_BODY"; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_radiko() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://radiko.jp/area" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *'class="OUT"'* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://radiko.jp/area"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *'class="OUT"'* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "${body^^}" == *"JAPAN"* ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY^^}" == *"JAPAN"* ]]; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_rakuten_jp() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://api-live.tv.rakuten.co.jp/v1/contents/387878/playinfo?device_id=2" \
-        -sS --max-time 8 -A "$UA_CHROME" \
-        -H "origin: https://live.tv.rakuten.co.jp" -H "referer: https://live.tv.rakuten.co.jp/" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"IS_FOREIGN"* || "$body" == *"NotDomesticException"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://api-live.tv.rakuten.co.jp/v1/contents/387878/playinfo?device_id=2" \
+        -H "origin: https://live.tv.rakuten.co.jp" -H "referer: https://live.tv.rakuten.co.jp/"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"IS_FOREIGN"* || "$REG_BODY" == *"NotDomesticException"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"in_vod"* || "$body" == *"status"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e 'type == "object" and ((.in_vod // null) != null or ((.stream_name // "") != "") or ((.hls // "") != ""))' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 # TW / HK / SG / KR Regional Checks
-probe_reg_bili_tw() {
-    local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://api.bilibili.com/pgc/player/web/playurl?avid=50762638&cid=100279344&qn=0&type=&otype=json&ep_id=268176&fourk=1&fnver=0&fnval=16&module=bangumi" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
+_probe_reg_bilibili_ep() {
+    local stack="$1" out="$2" reg_lbl="$3" url="$4"
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "$url" -L
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    code=$(jq -r '.code // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ "$code" == "0" ]]; then
-        write_media_res "$out" "yes" "TW" ""
+        write_media_res "$out" "yes" "$reg_lbl" ""
     elif [[ "$code" == "-10403" ]]; then
         write_media_res "$out" "no" "" ""
     else
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
+}
+
+probe_reg_bili_tw() {
+    _probe_reg_bilibili_ep "$1" "$2" "TW" "https://api.bilibili.com/pgc/player/web/playurl?avid=50762638&cid=100279344&qn=0&type=&otype=json&ep_id=268176&fourk=1&fnver=0&fnval=16&module=bangumi"
 }
 
 probe_reg_bili_hkmctw() {
-    local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://api.bilibili.com/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
-    if [[ "$code" == "0" ]]; then
-        write_media_res "$out" "yes" "HK" ""
-    elif [[ "$code" == "-10403" ]]; then
-        write_media_res "$out" "no" "" ""
-    else
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    fi
+    _probe_reg_bilibili_ep "$1" "$2" "HK" "https://api.bilibili.com/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi"
 }
 
 probe_reg_bili_cn() {
-    local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://api.bilibili.com/pgc/player/web/playurl?avid=82846771&qn=0&type=&otype=json&ep_id=307247&fourk=1&fnver=0&fnval=16&module=bangumi" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
-    if [[ "$code" == "0" ]]; then
-        write_media_res "$out" "yes" "CN" ""
-    elif [[ "$code" == "-10403" ]]; then
-        write_media_res "$out" "no" "" ""
-    else
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    fi
+    _probe_reg_bilibili_ep "$1" "$2" "CN" "https://api.bilibili.com/pgc/player/web/playurl?avid=82846771&qn=0&type=&otype=json&ep_id=307247&fourk=1&fnver=0&fnval=16&module=bangumi"
 }
 
 probe_reg_kktv() {
     local stack="$1" out="$2"
-    local body cc allowed
-    body=$(curl_s "$stack" "https://api.kktv.me/v3/ipcheck" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    cc=$(jq -r '.data.country // empty' <<<"$body" 2>/dev/null || true)
-    allowed=$(jq -r 'if .data.is_allowed == null then "" else (.data.is_allowed|tostring) end' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc="" allowed=""
+    reg_fetch "$stack" "https://api.kktv.me/v3/ipcheck"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    cc=$(jq -r '.data.country // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    allowed=$(jq -r 'if .data.is_allowed == null then "" else (.data.is_allowed|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ "$allowed" == "true" ]]; then
         write_media_res "$out" "yes" "${cc:-TW}" ""
     elif [[ "$cc" == "TW" && "$allowed" == "false" ]]; then
         write_media_res "$out" "idc" "TW" ""
-    else
+    elif [[ "$allowed" == "false" ]]; then
         write_media_res "$out" "no" "" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_hami() {
     local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://hamivideo.hinet.net/api/play.do?id=OTT_VOD_0000249064&freeProduct=1" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "https://hamivideo.hinet.net/api/play.do?id=OTT_VOD_0000249064&freeProduct=1"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    code=$(jq -r '.code // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$code" in
         "06001-107") write_media_res "$out" "yes" "TW" "" ;;
         "06001-106") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        *)           write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_4gtv() {
     local stack="$1" out="$2"
-    local body data
-    body=$(curl_s "$stack" "https://api2.4gtv.tv/Web/IsTaiwanArea" --tlsv1.3 -sS --max-time 8 -A "$UA_CHROME" \
-        -H "origin: https://www.4gtv.tv" -H "referer: https://www.4gtv.tv/" 2>/dev/null || true)
-    data=$(jq -r '.Data // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 data=""
+    reg_fetch "$stack" "https://api2.4gtv.tv/Web/IsTaiwanArea" --tlsv1.3 \
+        -H "origin: https://www.4gtv.tv" -H "referer: https://www.4gtv.tv/"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    data=$(jq -r '.Data // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$data" in
         "Y") write_media_res "$out" "yes" "TW" "" ;;
         "N") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        *)   write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_catchplay() {
     local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://sunapi.catchplay.com/geo" -sS --max-time 8 -A "$UA_CHROME" \
-        -H "authorization: Basic NTQ3MzM0NDgtYTU3Yi00MjU2LWE4MTEtMzdlYzNkNjJmM2E0Ok90QzR3elJRR2hLQ01sSDc2VEoy" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
-    case "$code" in
-        "0") write_media_res "$out" "yes" "$(jq -r '.isoCode // empty' <<<"$body" 2>/dev/null)" "" ;;
-        "100016") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
-    esac
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "https://sunapi.catchplay.com/geo" \
+        -H "authorization: Basic NTQ3MzM0NDgtYTU3Yi00MjU2LWE4MTEtMzdlYzNkNjJmM2E0Ok90QzR3elJRR2hLQ01sSDc2VEoy"
+    reg_guard_http "$stack" "$out" && return
+    code=$(jq -r '.code // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$code" == "100016" || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" && "$code" == "0" ]]; then
+        write_media_res "$out" "yes" "$(jq -r '.isoCode // empty' <<<"$REG_BODY" 2>/dev/null)" ""
+    else
+        write_media_res "$out" "bad" "" ""
+    fi
 }
 
 probe_reg_litv() {
     local stack="$1" out="$2"
     local uuid="11111111-2222-4333-8444-555555555555"
     [[ -r /proc/sys/kernel/random/uuid ]] && uuid=$(cat /proc/sys/kernel/random/uuid)
-    local body
-    body=$(curl_s "$stack" "https://www.litv.tv/api/get-urls-no-auth" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.litv.tv/api/get-urls" \
         -H "content-type: application/json" -H "origin: https://www.litv.tv" \
-        -H "referer: https://www.litv.tv/drama/watch/VOD00328856" \
-        --data-raw "{\"AssetId\":\"vod70810-000001M001_1500K\",\"MediaType\":\"vod\",\"puid\":\"${uuid}\"}" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"AssetURLs"* || "$body" == *"42000075"* ]]; then
+        -H "referer: https://www.litv.tv/channel/watch/4gtv-4gtv009" \
+        --data-raw "{\"AssetId\":\"4gtv-4gtv009\",\"MediaType\":\"channel\",\"puid\":\"${uuid}\"}"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"42000087"* || "$REG_BODY" == *"OutsideRegionError"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" ]] && { [[ "$REG_BODY" == *"42000075"* ]] || jq -e '((.result.AssetURLs // .data.AssetURLs // .AssetURLs // []) | type == "array") and ((.result.AssetURLs // .data.AssetURLs // .AssetURLs // []) | length > 0)' <<<"$REG_BODY" >/dev/null 2>&1; }; then
         write_media_res "$out" "yes" "TW" ""
-    elif [[ "$body" == *"42000087"* ]]; then
-        write_media_res "$out" "no" "" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_mytvsuper() {
     local stack="$1" out="$2"
-    local body cc sup
-    body=$(curl_s "$stack" "https://www.mytvsuper.com/api/auth/getSession/self/" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    cc=$(jq -r '.country_code // empty' <<<"$body" 2>/dev/null || true)
-    sup=$(jq -r 'if .supported_country == null then "" else (.supported_country|tostring) end' <<<"$body" 2>/dev/null || true)
-    if [[ "$cc" == "HK" || "$sup" == "true" ]]; then
-        write_media_res "$out" "yes" "HK" ""
-    else
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc="" sup=""
+    reg_fetch "$stack" "https://www.mytvsuper.com/api/auth/getSession/self/"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] && jq -e 'type == "object"' <<<"$REG_BODY" >/dev/null 2>&1 || { write_media_res "$out" "bad" "" ""; return; }
+    cc=$(jq -r '.country_code // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    sup=$(jq -r 'if .supported_country == null then "" else (.supported_country|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$sup" == "false" ]]; then
         write_media_res "$out" "no" "" ""
+    elif [[ "$sup" == "true" || ( "$cc" == "HK" && -z "$sup" ) ]]; then
+        write_media_res "$out" "yes" "HK" ""
+    elif [[ -n "$cc" ]]; then
+        write_media_res "$out" "no" "" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_viutv() {
     local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://api.viu.now.com/p8/3/getLiveURL" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "https://api.viu.now.com/p8/3/getLiveURL" \
         -X POST -H "Content-Type: application/json" \
-        -d '{"callerReferenceNo":"20210726112323","contentId":"099","contentType":"Channel","channelno":"099","mode":"prod","deviceId":"29b3cb117a635d5b56","deviceType":"ANDROID_WEB"}' 2>/dev/null || true)
-    code=$(jq -r '.responseCode // empty' <<<"$body" 2>/dev/null || true)
+        -d '{"callerReferenceNo":"20210726112323","contentId":"099","contentType":"Channel","channelno":"099","mode":"prod","deviceId":"29b3cb117a635d5b56","deviceType":"ANDROID_WEB"}'
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    code=$(jq -r '.responseCode // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$code" in
-        "SUCCESS") write_media_res "$out" "yes" "HK" "" ;;
+        "SUCCESS")        write_media_res "$out" "yes" "HK" "" ;;
         "GEO_CHECK_FAIL") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        *)                write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_viucom() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://www.viu.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    local reg
-    reg=$(awk -F'/' '{print toupper($5)}' <<<"$url")
-    if [[ "$reg" == "NO-SERVICE" || "$url" == *"no-service"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 reg=""
+    reg_fetch "$stack" "https://www.viu.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "viu\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    reg=$(awk -F'/' '{print toupper($5)}' <<<"$REG_URL")
+    if [[ "$reg" == "NO-SERVICE" || "${REG_URL,,}" == *"no-service"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" && ${#reg} -eq 2 ]]; then
+    elif [[ "$REG_CODE" == "200" && "$reg" =~ ^[A-Z]{2}$ ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "$reg" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_bglobal() {
     local stack="$1" out="$2"
-    local body code
-    body=$(curl_s "$stack" "https://api.bilibili.tv/intl/gateway/web/playurl?s_locale=en_US&platform=web&ep_id=347666" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    code=$(jq -r '.code // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "https://api.bilibili.tv/intl/gateway/web/playurl?s_locale=en_US&platform=web&ep_id=347666" -L
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    code=$(jq -r '.code // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$code" in
-        "0") write_media_res "$out" "yes" "SEA" "" ;;
+        "0")                   write_media_res "$out" "yes" "SEA" "" ;;
         "10003003"|"10004001") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        *)                     write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_mewatch() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://cdn.mewatch.sg/api/items/97098/videos?delivery=stream%2Cprogressive&ff=idp%2Cldp%2Crpt%2Ccd&lang=en&resolution=External&segments=all" \
-        -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *'"code":8002'* || "$body" == *"not permitted"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://cdn.mewatch.sg/api/items/97098/videos?delivery=stream%2Cprogressive&ff=idp%2Cldp%2Crpt%2Ccd&lang=en&resolution=External&segments=all"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *'"code":8002'* || "${REG_BODY,,}" == *"not permitted"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "${body,,}" == *"stream"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '(type == "array" and length > 0 and ((.[0].delivery // "") != "" or ((.[0].url // "") | startswith("http")))) or (type == "object" and ((.delivery // "") != "" or ((.url // "") | startswith("http"))))' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "SG" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_iqiyi() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.iq.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.iq.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local hdrs reg
-    hdrs=$(curl_s "$stack" "https://www.iq.com/" -sSL -D - -o /dev/null --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    reg=$(printf '%s' "$hdrs" | grep -oE 'mod=[a-z]+' | head -n 1 | cut -d= -f2 | tr '[:lower:]' '[:upper:]' || true)
+    local hdr_f="${out}.h" code="" rc=0 reg=""
+    code=$(curl_s "$stack" "https://www.iq.com/" -sSL -D "$hdr_f" -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null) || rc=$?
+    if [[ -f "$hdr_f" ]]; then
+        reg=$(grep -oE 'mod=[a-z]+' "$hdr_f" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr '[:lower:]' '[:upper:]' || true)
+        rm -f "$hdr_f"
+    fi
     [[ "$reg" == "NTW" ]] && reg="TW"
-    if [[ -n "$reg" ]]; then
+    if ((rc == 28 || rc == 18)); then
+        write_media_res "$out" "bad" "" ""
+    elif [[ -z "$code" || "$code" == "000" ]]; then
+        [[ "$stack" == "6" && ( $rc -eq 6 || $rc -eq 7 ) ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+    elif [[ "$code" == "429" ]]; then
+        write_media_res "$out" "limited" "$reg" ""
+    elif [[ "$code" =~ ^5[0-9]{2}$ ]]; then
+        write_media_res "$out" "bad" "$reg" ""
+    elif [[ "$reg" == "CN" ]]; then
+        write_media_res "$out" "cn" "CN" ""
+    elif [[ "$code" == "403" || "$code" == "451" ]]; then
+        write_media_res "$out" "no" "$reg" ""
+    elif [[ "$code" == "200" && -n "$reg" ]]; then
         write_media_res "$out" "yes" "$reg" ""
     else
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_wavve() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://apis.wavve.com/fz/streaming?device=pc&partner=pooq&apikey=E5F3E0D30947AA5440556471321BB6D9&credential=none&service=wavve&pooqzone=none&region=kor&drm=pr&targetage=all&contentid=MV_C3001_C300000012559&contenttype=movie&hdr=sdr&videocodec=avc&audiocodec=ac3&issurround=n&format=normal&withinsubtitle=n&action=dash&protocol=dash&quality=auto&deviceModelId=Windows%2010&guid=1a8e9c88-6a3b-11ed-8584-eed06ef80652&lastplayid=none&authtype=cookie&isabr=y&ishevc=n" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"warning_kr"* || "$body" == *"warning_en"* || "$body" == *"403 Forbidden"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://apis.wavve.com/fz/streaming?device=pc&partner=pooq&apikey=E5F3E0D30947AA5440556471321BB6D9&credential=none&service=wavve&pooqzone=none&region=kor&drm=pr&targetage=all&contentid=MV_C3001_C300000012559&contenttype=movie&hdr=sdr&videocodec=avc&audiocodec=ac3&issurround=n&format=normal&withinsubtitle=n&action=dash&protocol=dash&quality=auto&deviceModelId=Windows%2010&guid=1a8e9c88-6a3b-11ed-8584-eed06ef80652&lastplayid=none&authtype=cookie&isabr=y&ishevc=n" -L
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"warning_kr"* || "$REG_BODY" == *"warning_en"* || "$REG_BODY" == *"403 Forbidden"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"playurl"* || "$body" == *"resultcode"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e 'type == "object" and (((.playurl // "") != "") or (.awscookie != null))' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "KR" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_navertv() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "creatorhub-api.naver.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "creatorhub-api.naver.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local body hcode err
-    body=$(curl_s "$stack" "https://creatorhub-api.naver.com/api/v9.0/clipviewer/card?userInteraction=true&seedType=SPECIFIC&seedMediaId=D5F6002B12B06B813F71A4FF41F6242F3596&serviceType=NAVER_TV&mediaType=SHORT_FORM" \
-        -sS --max-time 8 -A "$UA_CHROME" \
-        -H "Origin: https://m.naver.com" -H "Referer: https://m.naver.com/" -H "x-creator-hub-sid: clip" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 hcode="" err="" has_content=""
+    reg_fetch "$stack" "https://creatorhub-api.naver.com/api/v9.0/clipviewer/card?userInteraction=true&seedType=SPECIFIC&seedMediaId=D5F6002B12B06B813F71A4FF41F6242F3596&serviceType=NAVER_TV&mediaType=SHORT_FORM" \
+        -H "Origin: https://m.naver.com" -H "Referer: https://m.naver.com/" -H "x-creator-hub-sid: clip"
+    reg_guard_http "$stack" "$out" && return
+    err=$(jq -r '.body.card.content.error.errorCode // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$err" == "COUNTRY_LOCK" || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
         return
     fi
-    hcode=$(jq -r '.header.code // empty' <<<"$body" 2>/dev/null || true)
-    err=$(jq -r '.body.card.content.error.errorCode // empty' <<<"$body" 2>/dev/null || true)
-    if [[ "$err" == "COUNTRY_LOCK" ]]; then
-        write_media_res "$out" "no" "" ""
-    elif [[ "$hcode" == "0" && -z "$err" ]]; then
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    hcode=$(jq -r '.header.code // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    has_content=$(jq -r 'if (.body.card.content | type) == "object" and ((.body.card.content | keys | length) > 0) then "1" else "0" end' <<<"$REG_BODY" 2>/dev/null || echo "0")
+    if [[ "$hcode" == "0" && -z "$err" && "$has_content" == "1" ]]; then
         write_media_res "$out" "yes" "KR" ""
     else
         write_media_res "$out" "bad" "" ""
@@ -4992,240 +7300,251 @@ probe_reg_navertv() {
 }
 
 # GB & EU Regional Checks
-# Repaired BBC iPlayer check (supports CMAF vs-cmaf-push-uk as well as legacy vs-hls-push-uk)
 probe_reg_bbc() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/mediaset/pc/vpid/bbc_one_london/format/json/jsfunc/JS_callbacks0" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"geolocation"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/mediaset/pc/vpid/bbc_one_london/format/json/jsfunc/JS_callbacks0" -L
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_BODY,,}" == *"service error"* || "${REG_BODY,,}" == *"temporarily unavailable"* || "${REG_BODY,,}" == *"temporary geolocation"* ]]; then
+        write_media_res "$out" "bad" "" ""
+    elif [[ "$REG_BODY" == *'"geolocation"'* || "${REG_BODY,,}" == *"ukonly"* || "${REG_BODY,,}" == *"not available in your location"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" =~ vs-(cmaf|hls)-push-uk|ak-uk-live|limelight-uk-live ]]; then
+    elif [[ "$REG_CODE" == "200" && "$REG_BODY" =~ vs-(cmaf|hls)-push-uk|ak-uk-live|limelight-uk-live ]]; then
         write_media_res "$out" "yes" "GB" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_itvx() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://magni.itv.com/playlist/itvonline/ITV/10_4782_0001.001" \
-        -sSL --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://magni.itv.com/playlist/itvonline/ITV/10_4782_0001.001" -L \
         -H "Accept: application/vnd.itv.vod.playlist.v2+json" \
         -H "Content-Type: application/json" \
         -H "Origin: https://www.itv.com" -H "Referer: https://www.itv.com/" \
-        --data-raw '{"user":{"entitlements":[]},"device":{"manufacturer":"Chrome","model":"136.0.0.0","os":{"name":"Windows","version":"10","type":"desktop"}},"client":{"version":"4.1","id":"browser","supportsAdPods":true,"service":"itv.x","appversion":"2.237.0"},"variantAvailability":{"player":"dash","featureset":{"min":["mpeg-dash","widevine","outband-webvtt","hd","single-track"],"max":["mpeg-dash","widevine","outband-webvtt","hd","single-track"]},"platformTag":"dotcom"}}' 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${body,,}" == *"outside of allowed geographic"* ]]; then
+        --data-raw '{"user":{"entitlements":[]},"device":{"manufacturer":"Chrome","model":"136.0.0.0","os":{"name":"Windows","version":"10","type":"desktop"}},"client":{"version":"4.1","id":"browser","supportsAdPods":true,"service":"itv.x","appversion":"2.237.0"},"variantAvailability":{"player":"dash","featureset":{"min":["mpeg-dash","widevine","outband-webvtt","hd","single-track"],"max":["mpeg-dash","widevine","outband-webvtt","hd","single-track"]},"platformTag":"dotcom"}}'
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_BODY,,}" == *"outside of allowed geographic"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *'"Playlist"'* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '
+        def has_items:
+            type == "array" and
+            any(.[]; (type == "object" and length > 0) or (type == "string" and test("\\S")));
+        def media:
+            any((.MediaFiles, .Locations, .Streams); has_items);
+        type == "object" and (
+            .Playlist |
+            if type == "array" then has_items
+            elif type != "object" then false
+            elif has("Video") then
+                .Video |
+                if type != "object" then false
+                elif has("MediaFiles") or has("Locations") or has("Streams") then media
+                else any((.Base, .Url, .Href, .Stream, .Manifest); type == "string" and test("\\S"))
+                end
+            else media end
+        )
+    ' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "GB" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_channel4() {
     local stack="$1" out="$2"
-    local code
-    code=$(curl_s "$stack" "https://www.channel4.com/simulcast/channels/C4" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
-    case "$code" in
-        "200") write_media_res "$out" "yes" "GB" "" ;;
-        "403"|"451") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
-    esac
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.channel4.com/simulcast/channels/C4" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "channel4\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" ]] && ! reg_is_generic_html && \
+         { jq -e 'type == "object" and (has("slotInfo") or has("channel"))' <<<"$REG_BODY" >/dev/null 2>&1 || [[ "${REG_BODY,,}" == *"channel4"* || "${REG_BODY,,}" == *"channel 4"* ]]; }; then
+        write_media_res "$out" "yes" "GB" ""
+    else
+        write_media_res "$out" "bad" "" ""
+    fi
 }
 
 probe_reg_zdf() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "api.zdf.de")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "api.zdf.de")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local ptmd m3u8 code
-    ptmd=$(curl_s "$stack" "https://api.zdf.de/tmd/2/ngplayer_2_5/live/ptmd/247onAir-201" \
-        -sS --max-time 8 -A "$UA_CHROME" \
-        -H "Api-Auth: Bearer 20c238b5345eb428d01ae5c748c5076f033dfcc7" 2>/dev/null || true)
-    if [[ -z "$ptmd" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    if [[ "$ptmd" == *"notAllowed"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 m3u8=""
+    reg_fetch "$stack" "https://api.zdf.de/tmd/2/ngplayer_2_5/live/ptmd/247onAir-201" \
+        -H "Api-Auth: Bearer 20c238b5345eb428d01ae5c748c5076f033dfcc7"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"notAllowed"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
         return
     fi
-    m3u8=$(jq -r '.. | .uri? // empty' <<<"$ptmd" 2>/dev/null | grep '/de/.*\.m3u8' | head -n 1 || true)
-    [[ -z "$m3u8" ]] && m3u8=$(jq -r '.. | .uri? // empty' <<<"$ptmd" 2>/dev/null | grep '\.m3u8' | head -n 1 || true)
-    if [[ -z "$m3u8" ]]; then
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    m3u8=$(jq -r '.. | .uri? // empty' <<<"$REG_BODY" 2>/dev/null | grep '/de/.*\.m3u8' | head -n 1 || true)
+    [[ -z "$m3u8" ]] && m3u8=$(jq -r '.. | .uri? // empty' <<<"$REG_BODY" 2>/dev/null | grep '\.m3u8' | head -n 1 || true)
+    [[ -n "$m3u8" ]] || { write_media_res "$out" "bad" "" ""; return; }
+
+    reg_fetch "$stack" "$m3u8" -L --max-time 6
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" && "$REG_BODY" == *"#EXTM3U"* ]]; then
+        write_media_res "$out" "yes" "DE" ""
+    else
         write_media_res "$out" "bad" "" ""
-        return
     fi
-    code=$(curl_s "$stack" "$m3u8" -sSL -o /dev/null --max-time 6 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
-    case "$code" in
-        "200") write_media_res "$out" "yes" "DE" "" ;;
-        "403"|"451") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
-    esac
 }
 
 probe_reg_molotov() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "fapi.molotov.tv")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "fapi.molotov.tv")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local body res
-    body=$(curl_s "$stack" "https://fapi.molotov.tv/v1/open-europe/is-france" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    res=$(jq -r 'if .is_france == null then "" else (.is_france|tostring) end' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 res=""
+    reg_fetch "$stack" "https://fapi.molotov.tv/v1/open-europe/is-france"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    res=$(jq -r 'if .is_france == null then "" else (.is_france|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
     case "$res" in
-        "true") write_media_res "$out" "yes" "FR" "" ;;
+        "true")  write_media_res "$out" "yes" "FR" "" ;;
         "false") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        *)       write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_skyshowtime() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.skyshowtime.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.skyshowtime.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp meta code="" url="" body reg
-    resp=$(curl_s "$stack" "https://www.skyshowtime.com/" -sSL --compressed --max-time 8 -A "$UA_CHROME" \
-        -w "\n_META_:%{http_code}|%{url_effective}" 2>/dev/null || true)
-    meta=$(printf '%s\n' "$resp" | grep '^_META_:' | tail -n 1 | tr -d '\r' || true)
-    if [[ "$meta" =~ ^_META_:([0-9]+)\|(.*)$ ]]; then
-        code="${BASH_REMATCH[1]}"
-        url="${BASH_REMATCH[2]}"
-    fi
-    body=$(printf '%s' "$resp" | sed '/^_META_:/d')
-    reg=$(printf '%s' "$body" | grep -oE '"territory":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"where-can-i-stream"* || "$code" == "403" || "$code" == "451" || -z "$reg" || "$reg" == "XX" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 reg=""
+    reg_fetch "$stack" "https://www.skyshowtime.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "skyshowtime\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    reg=$(printf '%s' "$REG_BODY" | grep -oE '"territory":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+    if [[ "${REG_URL,,}" == *"where-can-i-stream"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" || "$reg" == "XX" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && -n "$reg" ]]; then
         write_media_res "$out" "yes" "$reg" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 # Additional Verified Regional Probes (UK Sky/NOW, Channel 5, Discovery+, Pluto TV, US, JP, TW, HK, KR, EU, AU/NZ)
 probe_reg_sky_uk() {
     local stack="$1" out="$2"
-    local body st reg
-    body=$(curl_s "$stack" "https://ovp.nowtv.com/ls/localisation" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 st="" reg="" err_c=""
+    reg_fetch "$stack" "https://ovp.nowtv.com/ls/localisation" \
         -H "x-skyott-appnamespace: NOWUK" \
         -H "x-skyott-proposition: NOWOTT" \
         -H "x-skyott-provider: NOWTV" \
         -H "x-skyott-territory: GB" \
         -H "x-skyott-device: COMPUTER" \
         -H "x-skyott-platform: PC" \
-        -H "x-skyott-language: en" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    st=$(jq -r '.territoryAvailabilityStatus // empty' <<<"$body" 2>/dev/null || true)
-    reg=$(jq -r '.headers."x-skyott-activeterritory" // empty' <<<"$body" 2>/dev/null || true)
-    if [[ "$st" == "AVAILABLE" ]]; then
+        -H "x-skyott-language: en"
+    reg_guard_http "$stack" "$out" && return
+    st=$(jq -r '.territoryAvailabilityStatus // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    reg=$(jq -r '.headers."x-skyott-activeterritory" // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    err_c=$(jq -r '.errorCode // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "$REG_CODE" == "200" && "$st" == "AVAILABLE" ]]; then
         [[ -z "$reg" || "$reg" == "XX" ]] && reg="GB"
         write_media_res "$out" "yes" "$reg" ""
-    elif [[ "$st" == "UNAVAILABLE" ]]; then
+    elif [[ "$st" == "UNAVAILABLE" || "$err_c" == "OVP_"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_channel5() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://www.channel5.com/api/fe-config" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"geo-restriction"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.channel5.com/api/fe-config" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "channel5\.com|my5\.tv" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"geo-restriction"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && ! reg_is_generic_html && \
+         { { [[ "${REG_BODY,,}" == *"channel5"* || "${REG_BODY,,}" == *"my5"* ]] && ! jq -e 'type == "object" and (length == 0 or has("error") or has("errors"))' <<<"$REG_BODY" >/dev/null 2>&1; } || \
+           jq -e 'type == "object" and (length > 0) and (has("error") | not) and (has("errors") | not)' <<<"$REG_BODY" >/dev/null 2>&1; }; then
         write_media_res "$out" "yes" "GB" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_discovery() {
     local stack="$1" out="$2"
-    local body realm cc
-    body=$(curl_s "$stack" "https://global-prod.disco-api.com/bootstrapInfo" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 realm="" cc=""
+    reg_fetch "$stack" "https://global-prod.disco-api.com/bootstrapInfo" \
         -H "origin: https://www.discoveryplus.com" -H "referer: https://www.discoveryplus.com/" \
         -H "x-disco-client: WEB:UNKNOWN:dplus_us:2.46.0" \
-        -H "x-disco-params: bid=dplus,hn=www.discoveryplus.com" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    realm=$(jq -r '.data.attributes.realm // empty' <<<"$body" 2>/dev/null || true)
-    cc=$(jq -r '.data.attributes.mainTerritoryCode // empty' <<<"$body" 2>/dev/null | tr '[:lower:]' '[:upper:]')
-    if [[ "$realm" == "dplusapac" || -z "$cc" ]]; then
+        -H "x-disco-params: bid=dplus,hn=www.discoveryplus.com"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] && jq -e '(.data.attributes | type) == "object"' <<<"$REG_BODY" >/dev/null 2>&1 || { write_media_res "$out" "bad" "" ""; return; }
+    realm=$(jq -r '.data.attributes.realm // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    cc=$(jq -r '.data.attributes.mainTerritoryCode // empty' <<<"$REG_BODY" 2>/dev/null | tr '[:lower:]' '[:upper:]')
+    if [[ "$realm" == "dplusapac" ]]; then
         write_media_res "$out" "no" "" ""
-    else
+    elif [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
         write_media_res "$out" "yes" "$cc" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_plutotv() {
     local stack="$1" out="$2"
-    local res code url seg
-    res=$(curl_s "$stack" "https://pluto.tv/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"plutotv-is-not-available"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 seg=""
+    reg_fetch "$stack" "https://pluto.tv/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "pluto\.tv" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"plutotv-is-not-available"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
-        seg=$(awk -F'/' '{print toupper($4)}' <<<"$url")
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"pluto"* ]] && ! reg_is_generic_html; then
+        seg=$(awk -F'/' '{print toupper($4)}' <<<"$REG_URL")
         [[ "$seg" == "GB_IE" ]] && seg="GB"
         [[ "$seg" == "GSA" ]] && seg="DE"
         [[ "$seg" == "LATAM" ]] && seg="MX"
         [[ ${#seg} -ne 2 ]] && seg="US"
         write_media_res "$out" "yes" "$seg" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_amcplus() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://www.amcplus.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"geographic-restriction"* || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.amcplus.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "amcplus\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"geographic-restriction"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"amc"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "US" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_philo() {
     local stack="$1" out="$2"
-    local body st cc
-    body=$(curl_s "$stack" "https://content-us-east-2-fastly-b.www.philo.com/geo" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    st=$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)
-    cc=$(jq -r '.country // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 st="" cc=""
+    reg_fetch "$stack" "https://content-us-east-2-fastly-b.www.philo.com/geo"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    st=$(jq -r '.status // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    cc=$(jq -r '.country // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$st" in
         "SUCCESS") write_media_res "$out" "yes" "${cc:-US}" "" ;;
         "FAIL")    write_media_res "$out" "no" "" "" ;;
@@ -5235,45 +7554,51 @@ probe_reg_philo() {
 
 probe_reg_britbox() {
     local stack="$1" out="$2"
-    local res code url seg
-    res=$(curl_s "$stack" "https://www.britbox.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" =~ locationnotsupported|locationnotvalidated|britbox\.co\.uk || "$code" == "403" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 seg=""
+    reg_fetch "$stack" "https://www.britbox.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_URL,,}" =~ locationnotsupported|locationnotvalidated|britbox\.co\.uk || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
-        seg=$(awk -F'/' '{print toupper($4)}' <<<"$url")
+        return
+    fi
+    reg_url_on_domain "britbox\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"britbox"* ]] && ! reg_is_generic_html; then
+        seg=$(awk -F'/' '{print toupper($4)}' <<<"$REG_URL")
         [[ ${#seg} -ne 2 ]] && seg="US"
         write_media_res "$out" "yes" "$seg" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_lemino() {
     local stack="$1" out="$2"
-    local code
-    code=$(curl_s "$stack" "https://if.lemino.docomo.ne.jp/v1/user/delivery/watch/ready" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" \
-        -w '%{http_code}' -H "content-type: application/json" -H "origin: https://lemino.docomo.ne.jp" -H "referer: https://lemino.docomo.ne.jp/" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://if.lemino.docomo.ne.jp/v1/user/delivery/watch/ready" -L \
+        -H "content-type: application/json" -H "origin: https://lemino.docomo.ne.jp" -H "referer: https://lemino.docomo.ne.jp/" \
         -H "x-service-token: f365771afd91452fa279863f240c233d" -H "x-trace-id: 556db33f-d739-4a82-84df-dd509a8aa179" \
-        --data-raw '{"inflow_flows":[null,"crid://plala.iptvf.jp/group/b100ce3"],"play_type":1,"key_download_only":null,"quality":null,"groupcast":null,"avail_status":"1","terminal_type":3,"test_account":0,"content_list":[{"kind":"main","service_id":null,"cid":"00lm78dz30","lid":"a0lsa6kum1","crid":"crid://plala.iptvf.jp/vod/0000000000_00lm78dymn","preview":0,"trailer":0,"auto_play":0,"stop_position":0}]}' 2>/dev/null || true)
-    case "$code" in
-        "200") write_media_res "$out" "yes" "JP" "" ;;
-        "403"|"451") write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
-    esac
+        --data-raw '{"inflow_flows":[null,"crid://plala.iptvf.jp/group/b100ce3"],"play_type":1,"key_download_only":null,"quality":null,"groupcast":null,"avail_status":"1","terminal_type":3,"test_account":0,"content_list":[{"kind":"main","service_id":null,"cid":"00lm78dz30","lid":"a0lsa6kum1","crid":"crid://plala.iptvf.jp/vod/0000000000_00lm78dymn","preview":0,"trailer":0,"auto_play":0,"stop_position":0}]}'
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "docomo\.ne\.jp" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
+        write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" ]] && jq -e 'type == "object" and (length > 0) and (has("error") | not) and (has("errors") | not)' <<<"$REG_BODY" >/dev/null 2>&1; then
+        write_media_res "$out" "yes" "JP" ""
+    else
+        write_media_res "$out" "bad" "" ""
+    fi
 }
 
 probe_reg_fod() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://geocontrol1.stream.ne.jp/fod-geo/check.xml?time=1624504256" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *'TYPE="true"'* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://geocontrol1.stream.ne.jp/fod-geo/check.xml?time=1624504256"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "$REG_BODY" == *'TYPE="true"'* ]]; then
         write_media_res "$out" "yes" "JP" ""
-    elif [[ "$body" == *'TYPE="false"'* ]]; then
+    elif [[ "$REG_BODY" == *'TYPE="false"'* ]]; then
         write_media_res "$out" "no" "" ""
     else
         write_media_res "$out" "bad" "" ""
@@ -5282,96 +7607,96 @@ probe_reg_fod() {
 
 probe_reg_telasa() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.telasa.jp")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.telasa.jp")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local wcode body
-    wcode=$(curl_s "$stack" "https://www.telasa.jp/" -sSL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}' 2>/dev/null || true)
-    if [[ -z "$wcode" || "$wcode" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    elif [[ "$wcode" == "403" || "$wcode" == "451" || "$wcode" != "200" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.telasa.jp/" -L
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
+        return
+    elif [[ "$REG_CODE" != "200" ]]; then
+        write_media_res "$out" "bad" "" ""
         return
     fi
-    body=$(curl_s "$stack" "https://api-videopass-anon.kddi-video.com/v1/playback/system_status" \
-        -sS --max-time 8 -A "$UA_CHROME" -H "X-Device-ID: d36f8e6b-e344-4f5e-9a55-90aeb3403799" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"IPLocationNotAllowed"* ]]; then
+    reg_fetch "$stack" "https://api-videopass-anon.kddi-video.com/v1/playback/system_status" \
+        -H "X-Device-ID: d36f8e6b-e344-4f5e-9a55-90aeb3403799"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"IPLocationNotAllowed"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *'"type":"OK"'* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '(.status.type // .type // "") == "OK"' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_dmm() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://www.dmm.co.jp/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"/en/"* || "$url" == *"foreign"* || "$code" == "403" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.dmm.co.jp/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "dmm\.co\.jp|dmm\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"/en/"* || "${REG_URL,,}" == *"foreign"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"dmm"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "JP" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_myvideo() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "www.myvideo.net.tw")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.myvideo.net.tw")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local res code url
-    res=$(curl_s "$stack" "https://www.myvideo.net.tw/login.do" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${url,,}" =~ serviceareablock|outside-service-area || "$code" == "403" || "$code" == "451" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.myvideo.net.tw/login/" -L --compressed --max-time 10
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "myvideo\.net\.tw" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" =~ serviceareablock|outside-service-area || "$REG_BODY" == *"非服務範圍"* || "$REG_BODY" == *"僅提供台灣"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"myvideo"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "TW" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_nowtv() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "webtvapi.now.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "webtvapi.now.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local body code
-    body=$(curl_s "$stack" "https://webtvapi.now.com/10/7/getLiveURL" -sS --max-time 8 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 code=""
+    reg_fetch "$stack" "https://webtvapi.now.com/10/7/getLiveURL" \
         -X POST -H "Content-Type: application/json" -H "Origin: https://nowplayer.now.com" -H "Referer: https://nowplayer.now.com/" \
-        --data-raw '{"contentId":"630","contentType":"Channel","pin":"","deviceName":"Browser","deviceId":"w-678913af-3998-3998-3998-39983998","deviceType":"WEB","callerReferenceNo":"20261223151500"}' 2>/dev/null || true)
-    code=$(jq -r '.responseCode // empty' <<<"$body" 2>/dev/null || true)
+        --data-raw '{"contentId":"630","contentType":"Channel","pin":"","deviceName":"Browser","deviceId":"w-678913af-3998-3998-3998-39983998","deviceType":"WEB","callerReferenceNo":"20261223151500"}'
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    code=$(jq -r '.responseCode // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$code" in
-        "SUCCESS"|"NEED_SUB"|"NOT_LOGIN") write_media_res "$out" "yes" "HK" "" ;;
-        "GEO_CHECK_FAIL")                 write_media_res "$out" "no" "" "" ;;
-        *) [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" "" ;;
+        "SUCCESS"|"NEED_SUB") write_media_res "$out" "yes" "HK" "" ;;
+        "GEO_CHECK_FAIL")     write_media_res "$out" "no" "" "" ;;
+        *)                    write_media_res "$out" "bad" "" "" ;;
     esac
 }
 
 probe_reg_tvbanywhere() {
     local stack="$1" out="$2"
-    local body allow cc
-    body=$(curl_s "$stack" "https://uapisfm.tvbanywhere.com.sg/geoip/check/platform/android" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    allow=$(jq -r 'if .allow_in_this_country == null then "" else (.allow_in_this_country|tostring) end' <<<"$body" 2>/dev/null || true)
-    cc=$(jq -r '.country // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 allow="" cc=""
+    reg_fetch "$stack" "https://uapisfm.tvbanywhere.com.sg/geoip/check/platform/android"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    allow=$(jq -r 'if .allow_in_this_country == null then "" else (.allow_in_this_country|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
+    cc=$(jq -r '.country // empty' <<<"$REG_BODY" 2>/dev/null || true)
     case "$allow" in
         "true")  write_media_res "$out" "yes" "$cc" "" ;;
         "false") write_media_res "$out" "no" "" "" ;;
@@ -5381,34 +7706,31 @@ probe_reg_tvbanywhere() {
 
 probe_reg_tving() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://api.tving.com/v2a/media/stream/info?apiKey=1e7952d0917d6aab1f0293a063697610&mediaCode=RV60891248" \
-        -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${body,,}" == *"available in south korea"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://api.tving.com/v2a/media/stream/info?apiKey=1e7952d0917d6aab1f0293a063697610&mediaCode=RV60891248" -L
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_BODY,,}" == *"available in south korea"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"vod_type"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '((.body.content.vod_type // .vod_type // "") != "")' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "KR" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_kbs() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "cfpwwwapi.kbs.co.kr")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "cfpwwwapi.kbs.co.kr")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local body ret surl
-    body=$(curl_s "$stack" "https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/11" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    ret=$(jq -r '.ret // empty' <<<"$body" 2>/dev/null || true)
-    surl=$(jq -r '.channel_item[0].service_url // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 ret="" surl=""
+    reg_fetch "$stack" "https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/11"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    ret=$(jq -r '.ret // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    surl=$(jq -r '.channel_item[0].service_url // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ "$surl" == http* ]]; then
         write_media_res "$out" "yes" "KR" ""
     elif [[ "$ret" == "0" ]]; then
@@ -5420,132 +7742,120 @@ probe_reg_kbs() {
 
 probe_reg_soop() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://vod.sooplive.co.kr/player/97464151" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$url" == *"sooplive.com"* || "$code" == "403" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://vod.sooplive.co.kr/player/97464151" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    if reg_url_on_domain "sooplive\.com" || [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$url" == *"sooplive.co.kr"* && "$code" == "200" ]]; then
+    elif reg_url_on_domain "sooplive\.co\.kr" && [[ "$REG_CODE" == "200" ]] && [[ "${REG_BODY,,}" == *"soop"* || "${REG_BODY,,}" == *"afreeca"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "KR" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_joyn() {
     local stack="$1" out="$2"
-    local auth_resp tok body
-    auth_resp=$(curl_s "$stack" "https://auth.joyn.de/auth/anonymous" -sS --max-time 6 -A "$UA_CHROME" \
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 tok=""
+    reg_fetch "$stack" "https://auth.joyn.de/auth/anonymous" --max-time 6 \
         -X POST -H "Content-Type: application/json" \
-        -d '{"client_id":"b74b9f27-a994-4c45-b7eb-5b81b1c856e7","client_name":"web","anon_device_id":"b74b9f27-a994-4c45-b7eb-5b81b1c856e7"}' 2>/dev/null || true)
-    tok=$(jq -r '.access_token // empty' <<<"$auth_resp" 2>/dev/null || true)
-    if [[ -z "$tok" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    body=$(curl_s "$stack" "https://api.joyn.de/content/entitlement-token" -sS --max-time 6 -A "$UA_CHROME" \
+        -d '{"client_id":"b74b9f27-a994-4c45-b7eb-5b81b1c856e7","client_name":"web","anon_device_id":"b74b9f27-a994-4c45-b7eb-5b81b1c856e7"}'
+    reg_guard_http "$stack" "$out" && return
+    tok=$(jq -r '.access_token // empty' <<<"$REG_BODY" 2>/dev/null || true)
+    [[ -n "$tok" ]] || { write_media_res "$out" "bad" "" ""; return; }
+
+    reg_fetch "$stack" "https://api.joyn.de/content/entitlement-token" --max-time 6 \
         -H "x-api-key: 36lp1t4wto5uu2i2nk57ywy9on1ns5yg" -H "content-type: application/json" \
-        -H "authorization: Bearer ${tok}" -d '{"content_id":"daserste-de-hd","content_type":"LIVE"}' 2>/dev/null || true)
-    if [[ "$body" == *"ENT_AssetNotAvailableInCountry"* ]]; then
+        -H "authorization: Bearer ${tok}" -d '{"content_id":"daserste-de-hd","content_type":"LIVE"}'
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"ENT_AssetNotAvailableInCountry"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"entitlement_token"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '((.entitlement_token // "") != "")' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "DE" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_sky_de() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://edge.api.brightcove.com/playback/v1/accounts/1050888051001/videos/6247131490001" \
-        -sS --max-time 8 -A "$UA_CHROME" -H "Origin: https://www.sky.de" \
-        -H "Accept: application/json;pk=BCpkADawqM0OXCLe4eIkpyuir8Ssf3kIQAM62a1KMa4-1_vTOWQIxoHHD4-oL-dPmlp-rLoS-WIAcaAMKuZVMR57QY4uLAmP4Ov3V416hHbqr0GNNtzVXamJ6d4-rA3Xi98W-8wtypdEyjGEZNepUCt3D7UdMthbsG-Ean3V4cafT4nZX03st5HlyK1chp51SfA-vKcAOhHZ4_Oa9TTN61tEH6YqML9PWGyKrbuN5myICcGsFzP3R2aOF8c5rPCHT2ZAiG7MoavHx8WMjhfB0QdBr2fphX24CSpUKlcjEnQJnBiA1AdLg9iyReWrAdQylX4Eyhw5OwKiCGJznfgY6BDtbUmeq1I9r9RfmhP5bfxVGjILSEFZgXbMqGOvYdrdare0aW2fTCxeHdHt0vyKOWTC6CS1lrGJF2sFPKn1T1csjVR8s4MODqCBY1PTbHY4A9aZ-2MDJUVJDkOK52hGej6aXE5b9N9_xOT2B9wbXL1B1ZB4JLjeAdBuVtaUOJ44N0aCd8Ns0o02E1APxucQqrjnEociLFNB0Bobe1nkGt3PS74IQcs-eBvWYSpolldMH6TKLu8JqgdnM4WIp3FZtTWJRADgAmvF9tVDUG9pcJoRx_CZ4im-rn-AzN3FeOQrM4rTlU3Q8YhSmyEIoxYYqsFDwbFlhsAcvqQkgaElYtuciCL5i3U8N4W9rIhPhQJzsPafmLdWxBP_FXicyek25GHFdQzCiT8nf1o860Jv2cHQ4xUNcnP-9blIkLy9JmuB2RgUXOHzWsrLGGW6hq9wLUtqwEoxcEAAcNJgmoC0k8HE-Ga-NHXng6EFWnqiOg_mZ_MDd7gmHrrKLkQV" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "$body" == *"CLIENT_GEO"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://edge.api.brightcove.com/playback/v1/accounts/1050888051001/videos/6247131490001" \
+        -H "Origin: https://www.sky.de" \
+        -H "Accept: application/json;pk=BCpkADawqM0OXCLe4eIkpyuir8Ssf3kIQAM62a1KMa4-1_vTOWQIxoHHD4-oL-dPmlp-rLoS-WIAcaAMKuZVMR57QY4uLAmP4Ov3V416hHbqr0GNNtzVXamJ6d4-rA3Xi98W-8wtypdEyjGEZNepUCt3D7UdMthbsG-Ean3V4cafT4nZX03st5HlyK1chp51SfA-vKcAOhHZ4_Oa9TTN61tEH6YqML9PWGyKrbuN5myICcGsFzP3R2aOF8c5rPCHT2ZAiG7MoavHx8WMjhfB0QdBr2fphX24CSpUKlcjEnQJnBiA1AdLg9iyReWrAdQylX4Eyhw5OwKiCGJznfgY6BDtbUmeq1I9r9RfmhP5bfxVGjILSEFZgXbMqGOvYdrdare0aW2fTCxeHdHt0vyKOWTC6CS1lrGJF2sFPKn1T1csjVR8s4MODqCBY1PTbHY4A9aZ-2MDJUVJDkOK52hGej6aXE5b9N9_xOT2B9wbXL1B1ZB4JLjeAdBuVtaUOJ44N0aCd8Ns0o02E1APxucQqrjnEociLFNB0Bobe1nkGt3PS74IQcs-eBvWYSpolldMH6TKLu8JqgdnM4WIp3FZtTWJRADgAmvF9tVDUG9pcJoRx_CZ4im-rn-AzN3FeOQrM4rTlU3Q8YhSmyEIoxYYqsFDwbFlhsAcvqQkgaElYtuciCL5i3U8N4W9rIhPhQJzsPafmLdWxBP_FXicyek25GHFdQzCiT8nf1o860Jv2cHQ4xUNcnP-9blIkLy9JmuB2RgUXOHzWsrLGGW6hq9wLUtqwEoxcEAAcNJgmoC0k8HE-Ga-NHXng6EFWnqiOg_mZ_MDd7gmHrrKLkQV"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "$REG_BODY" == *"CLIENT_GEO"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"account_id"* ]]; then
+    elif [[ "$REG_CODE" == "200" ]] && jq -e '((.account_id // "") | tostring | length > 0)' <<<"$REG_BODY" >/dev/null 2>&1; then
         write_media_res "$out" "yes" "DE" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_canalplus() {
     local stack="$1" out="$2"
-    local res code url
-    res=$(curl_s "$stack" "https://boutique-tunnel.canalplus.com/" -sL -o /dev/null --max-time 8 -A "$UA_CHROME" -w '%{http_code}|%{url_effective}' 2>/dev/null || true)
-    code="${res%%|*}"; url="${res#*|}"
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${url,,}" =~ othercountry|other-country-blocking || "$code" == "403" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://boutique-tunnel.canalplus.com/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "canalplus\.com" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" =~ othercountry|other-country-blocking || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$code" == "200" ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"canal"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "FR" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_arte() {
     local stack="$1" out="$2"
-    local body n_streams
-    body=$(curl_s "$stack" "https://api.arte.tv/api/player/v2/config/de/LIVE" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    n_streams=$(jq -r '(.data.attributes.streams // []) | length' <<<"$body" 2>/dev/null || echo "0")
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 n_streams=""
+    reg_fetch "$stack" "https://api.arte.tv/api/player/v2/config/de/LIVE"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] && jq -e '(.data.attributes.streams | type) == "array"' <<<"$REG_BODY" >/dev/null 2>&1 || { write_media_res "$out" "bad" "" ""; return; }
+    n_streams=$(jq -r '.data.attributes.streams | length' <<<"$REG_BODY" 2>/dev/null || echo "")
     if [[ "$n_streams" =~ ^[1-9] ]]; then
         write_media_res "$out" "yes" "EU" ""
-    else
+    elif [[ "$n_streams" == "0" ]]; then
         write_media_res "$out" "no" "" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_raiplay() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://mediapolisvod.rai.it/relinker/relinkerServlet.htm?cont=VxXwi7UcqjApssSlashbjsAghviAeeqqEEqualeeqqEEqual&output=64" \
-        -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${body,,}" == *"video_no_available"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://mediapolisvod.rai.it/relinker/relinkerServlet.htm?cont=VxXwi7UcqjApssSlashbjsAghviAeeqqEEqualeeqqEEqual&output=64"
+    reg_guard_http "$stack" "$out" && return
+    if [[ "${REG_BODY,,}" == *"video_no_available"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$body" == *"<Mediapolis"* ]]; then
+    elif [[ "$REG_CODE" == "200" && "$REG_BODY" == *"<Mediapolis"* ]]; then
         write_media_res "$out" "yes" "IT" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_binge() {
     local stack="$1" out="$2"
-    if [[ "$stack" == "6" && -z "$(resolve_aaaa "startup.core.indazn.com")" ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "startup.core.indazn.com")" ]]; then
         write_media_res "$out" "noipv6" "" ""
         return
     fi
-    local resp code="" body allowed cc
-    resp=$(curl_s "$stack" "https://startup.core.indazn.com/v1/main/web?Platform=web&LandingPageKey=generic&Languages=en-AU&Brand=binge" \
-        --http1.1 -sS --max-time 8 -A "$UA_CHROME" \
-        -H "Accept: application/json" -H "Origin: https://binge.com.au" -H "Referer: https://binge.com.au/" \
-        -H "X-BRAND: binge" -H "x-dazn-marco: true" \
-        -w "\n_CODE_:%{http_code}" 2>/dev/null || true)
-    code=$(printf '%s\n' "$resp" | sed -n 's/^_CODE_:\([0-9]*\).*/\1/p' | tail -n 1)
-    body=$(printf '%s' "$resp" | sed '/^_CODE_:/d')
-    if [[ -z "$code" || "$code" == "000" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    allowed=$(jq -r 'if .Region.isAllowed == null then "" else (.Region.isAllowed|tostring) end' <<<"$body" 2>/dev/null || true)
-    cc=$(jq -r '.Region.GeolocatedCountry // .Region.Country // empty' <<<"$body" 2>/dev/null | tr '[:lower:]' '[:upper:]')
-    if [[ "$allowed" == "true" ]]; then
-        write_media_res "$out" "yes" "${cc:-AU}" ""
-    elif [[ "$allowed" == "false" || "$code" == "403" || "$code" == "451" || "$body" == *"132986"* ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 allowed="" cc=""
+    reg_fetch "$stack" "https://startup.core.indazn.com/v1/main/web?Platform=web&LandingPageKey=generic&Languages=en-AU&Brand=binge" \
+        --http1.1 -H "Accept: application/json" -H "Origin: https://binge.com.au" -H "Referer: https://binge.com.au/" \
+        -H "X-BRAND: binge" -H "x-dazn-marco: true"
+    reg_guard_http "$stack" "$out" && return
+    allowed=$(jq -r 'if .Region.isAllowed == null then "" else (.Region.isAllowed|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
+    cc=$(jq -r '.Region.GeolocatedCountry // .Region.Country // empty' <<<"$REG_BODY" 2>/dev/null | tr '[:lower:]' '[:upper:]')
+    if [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" || "$allowed" == "false" || "$REG_BODY" == *"132986"* ]]; then
         write_media_res "$out" "no" "" ""
+    elif [[ "$REG_CODE" == "200" && "$allowed" == "true" ]]; then
+        write_media_res "$out" "yes" "${cc:-AU}" ""
     else
         write_media_res "$out" "bad" "" ""
     fi
@@ -5553,63 +7863,63 @@ probe_reg_binge() {
 
 probe_reg_sbs() {
     local stack="$1" out="$2"
-    local body cc
-    body=$(curl_s "$stack" "https://www.sbs.com.au/api/v3/network?context=odwebsite" -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    cc=$(jq -r '.get.response.country_code // empty' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 cc=""
+    reg_fetch "$stack" "https://www.sbs.com.au/api/v3/network?context=odwebsite"
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    cc=$(jq -r '.get.response.country_code // empty' <<<"$REG_BODY" 2>/dev/null || true)
     if [[ "$cc" == "AU" ]]; then
         write_media_res "$out" "yes" "AU" ""
-    else
+    elif [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
         write_media_res "$out" "no" "" ""
+    else
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_abciview() {
     local stack="$1" out="$2"
-    local body playable
-    body=$(curl_s "$stack" "https://api.iview.abc.net.au/v2/show/abc-kids-live-stream/video/LS1604H001S00?embed=highlightVideo,selectedSeries" \
-        -sS --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    playable=$(jq -r 'if ._embedded.selectedVideo.playable == null then (.playable // "") else ._embedded.selectedVideo.playable end | tostring' <<<"$body" 2>/dev/null || true)
-    if [[ "${body,,}" == *"unavailable outside australia"* || "$playable" == "false" ]]; then
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 playable=""
+    reg_fetch "$stack" "https://api.iview.abc.net.au/v2/show/abc-kids-live-stream/video/LS1604H001S00?embed=highlightVideo,selectedSeries"
+    reg_guard_http "$stack" "$out" && return
+    playable=$(jq -r 'if (._embedded.selectedVideo.playable | type) == "boolean" then (._embedded.selectedVideo.playable | tostring) elif (.playable | type) == "boolean" then (.playable | tostring) else "" end' <<<"$REG_BODY" 2>/dev/null || true)
+    if [[ "${REG_BODY,,}" == *"unavailable outside australia"* || "$playable" == "false" || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "$playable" == "true" ]]; then
+    elif [[ "$REG_CODE" == "200" && "$playable" == "true" ]]; then
         write_media_res "$out" "yes" "AU" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_9now() {
     local stack="$1" out="$2"
-    local body
-    body=$(curl_s "$stack" "https://login.nine.com.au" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-    elif [[ "${body,,}" == *"geoblock"* ]]; then
+    if [[ "$stack" == "6" && -z "$RAW_PROXY" && -z "$(resolve_aaaa "www.9now.com.au")" ]]; then
+        write_media_res "$out" "noipv6" "" ""
+        return
+    fi
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0
+    reg_fetch "$stack" "https://www.9now.com.au/" -L --compressed
+    reg_guard_http "$stack" "$out" && return
+    reg_url_on_domain "9now\.com\.au" || { write_media_res "$out" "bad" "" ""; return; }
+    if [[ "${REG_URL,,}" == *"geoblock"* || "${REG_BODY,,}" == *"geoblock"* || "${REG_BODY,,}" == *"only available in australia"* || "${REG_BODY,,}" == *"not available in your"* || "$REG_CODE" == "403" || "$REG_CODE" == "451" ]]; then
         write_media_res "$out" "no" "" ""
-    elif [[ "${body,,}" == *"log in to"* ]]; then
+    elif [[ "$REG_CODE" == "200" && "${REG_BODY,,}" == *"9now"* ]] && ! reg_is_generic_html; then
         write_media_res "$out" "yes" "AU" ""
     else
-        write_media_res "$out" "no" "" ""
+        write_media_res "$out" "bad" "" ""
     fi
 }
 
 probe_reg_10play() {
     local stack="$1" out="$2"
-    local body allow
-    body=$(curl_s "$stack" "https://e410fasadvz.global.ssl.fastly.net/geo" -sSL --max-time 8 -A "$UA_CHROME" 2>/dev/null || true)
-    if [[ -z "$body" ]]; then
-        [[ "$stack" == "6" ]] && write_media_res "$out" "noipv6" "" "" || write_media_res "$out" "bad" "" ""
-        return
-    fi
-    allow=$(jq -r 'if .allow == null then "" else (.allow|tostring) end' <<<"$body" 2>/dev/null || true)
+    local REG_CODE="000" REG_URL="" REG_BODY="" REG_RC=0 allow=""
+    reg_fetch "$stack" "https://e410fasadvz.global.ssl.fastly.net/geo" -L
+    reg_guard_http "$stack" "$out" && return
+    [[ "$REG_CODE" == "403" || "$REG_CODE" == "451" ]] && { write_media_res "$out" "no" "" ""; return; }
+    [[ "$REG_CODE" == "200" ]] || { write_media_res "$out" "bad" "" ""; return; }
+    allow=$(jq -r 'if .allow == null then "" else (.allow|tostring) end' <<<"$REG_BODY" 2>/dev/null || true)
     case "$allow" in
         "true")  write_media_res "$out" "yes" "AU" "" ;;
         "false") write_media_res "$out" "no" "" "" ;;
@@ -5623,14 +7933,16 @@ resolve_region_suite() {
     if [[ "$REGION_OPT" != "auto" ]]; then
         case "${REGION_OPT,,}" in
             none|off|skip) echo "NONE" ;;
-            us|na|ca) echo "US" ;;
+            us|na|ca|mx) echo "US" ;;
             jp) echo "JP" ;;
             tw) echo "TW" ;;
             hk|mo) echo "HK" ;;
             sg|sea|my|th|id|vn|ph) echo "SG" ;;
             kr) echo "KR" ;;
             gb|uk) echo "GB" ;;
-            de|fr|eu|nl|it|es|ch|at|se) echo "EU_${cc:-DE}" ;;
+            de|at|ch) echo "EU_DE" ;;
+            fr|be|lu) echo "EU_FR" ;;
+            eu|nl|it|es|pt|se|no|fi|dk|ie|pl|cz|ro|hu|bg|gr|ua) echo "EU_GEN" ;;
             au|nz|oce) echo "AU" ;;
             cn) echo "CN" ;;
             *) echo "US" ;;
@@ -5722,7 +8034,7 @@ run_regional_suite() {
             binge)     echo "startup.core.indazn.com" ;;
             sbs)       echo "www.sbs.com.au" ;;
             abciview)  echo "api.iview.abc.net.au" ;;
-            ninenow)   echo "login.nine.com.au" ;;
+            ninenow)   echo "www.9now.com.au" ;;
             tenplay)   echo "10play.com.au" ;;
             *)         echo "" ;;
         esac
@@ -5740,7 +8052,7 @@ run_regional_suite() {
                 local st reg mth ext
                 IFS='|' read -r st reg mth ext <"$dir/reg_$k"
                 if [[ -z "$mth" && "$st" =~ ^(yes|org|web|app|idc|limited|cn|noprem)$ ]]; then
-                    mth=$(check_dns_unlock_method "$dom")
+                    mth=$(check_dns_unlock_method "$dom" "$stack")
                     write_media_res "$dir/reg_$k" "$st" "$reg" "$mth" "$ext"
                 fi
             fi
@@ -5926,7 +8238,6 @@ DNSBL_SERVERS=(
     "dnsbl.justspam.org"
     "rbl.abuse.ro"
     "bl.mailspike.net"
-    "z.mailspike.net"
     "bl.score.senderscore.com"
     "korea.services.net"
     "rbl.megarbl.net"
@@ -5952,7 +8263,7 @@ DNSBL_SERVERS_V6=(
     "bl.ipv6.spameatingmonkey.net"
     "dnsbl.justspam.org"
     "rbl.abuse.ro"
-    "z.mailspike.net"
+    "bl.mailspike.net"
     "dnsbl.zapbl.net"
 )
 
@@ -5969,14 +8280,153 @@ MAIL_PROVIDERS=(
     "163:163.com:163mx01.mxmail.netease.com"
 )
 
+# Pure RFC 5782 DNSBL dig output classifier (returns: skip| , clean| , marked|<tag> , listed|<tag>)
+# Requires explicit DNS header status NXDOMAIN or NOERROR from `dig +noall +comments +answer`;
+# never misclassifies DNS timeouts, SERVFAIL/REFUSED, open-resolver blocks (127.255.255.*, 127.0.0.255),
+# or captive-DNS non-127.* A records as clean.
+classify_dnsbl_dig_output() {
+    local zone="${1,,}" dig_out="$2"
+    local rcode=""
+    if [[ "$dig_out" =~ status:[[:space:]]*([A-Z0-9]+) ]]; then
+        rcode="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$rcode" != "NXDOMAIN" && "$rcode" != "NOERROR" ]]; then
+        printf 'skip|\n'
+        return 0
+    fi
+    if [[ "$rcode" == "NXDOMAIN" ]]; then
+        printf 'clean|\n'
+        return 0
+    fi
+
+    local -a ips=()
+    local tc_re='flags:[^;]*[[:space:]]tc([[:space:];]|$)'
+    mapfile -t ips < <(printf '%s\n' "$dig_out" | awk 'NF>=3 && $(NF-2)=="IN" && $(NF-1)=="A" && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $NF}')
+    if ((${#ips[@]} == 0)); then
+        if [[ "$dig_out" =~ $tc_re ]]; then
+            printf 'skip|\n'
+        else
+            printf 'clean|\n'
+        fi
+        return 0
+    fi
+
+    local ip_a has_127=0
+    for ip_a in "${ips[@]}"; do
+        if [[ "$ip_a" =~ ^127\.(255\.255\.[0-9]+|0\.[01]\.255)$ ]]; then
+            printf 'skip|\n'
+            return 0
+        fi
+        [[ "$ip_a" == 127.* ]] && has_127=1
+    done
+    if ((has_127 == 0)); then
+        # Non-127.0.0.0/8 answer on DNSBL query indicates captive/hijacked DNS resolver
+        printf 'skip|\n'
+        return 0
+    fi
+
+    if [[ "$zone" == "zen.spamhaus.org" ]]; then
+        local has_sbl=0 has_css=0 has_xbl=0 has_drop=0 has_pbl=0
+        for ip_a in "${ips[@]}"; do
+            case "$ip_a" in
+                127.0.0.2)             has_sbl=1 ;;
+                127.0.0.3)             has_css=1 ;;
+                127.0.0.[4-7])         has_xbl=1 ;;
+                127.0.0.9)             has_drop=1 ;;
+                127.0.0.10|127.0.0.11) has_pbl=1 ;;
+            esac
+        done
+        local -a tags=()
+        ((has_sbl))  && tags+=("SBL")
+        ((has_css))  && tags+=("CSS")
+        ((has_xbl))  && tags+=("XBL")
+        ((has_drop)) && tags+=("DROP")
+        ((has_pbl))  && tags+=("PBL")
+        local tag_str
+        tag_str=$(IFS='+'; echo "${tags[*]}")
+        if ((has_sbl || has_css || has_xbl || has_drop)); then
+            printf 'listed|%s\n' "${tag_str:-ZEN}"
+        elif ((has_pbl)); then
+            printf 'marked|%s\n' "${tag_str:-PBL}"
+        else
+            printf 'skip|\n'
+        fi
+        return 0
+    fi
+
+    local is_listed=0 is_marked=0 is_clean_wl=0
+    for ip_a in "${ips[@]}"; do
+        [[ "$ip_a" == 127.* ]] || continue
+        case "$zone" in
+            bl.mailspike.net|z.mailspike.net)
+                case "$ip_a" in
+                    127.0.0.2|127.0.0.1[0-2]) is_listed=1 ;;
+                    127.0.0.1[3-4])           is_marked=1 ;;
+                    127.0.0.1[5-9]|127.0.0.20) is_clean_wl=1 ;;
+                    *)                        is_marked=1 ;;
+                esac ;;
+            dnsbl.sorbs.net|spam.dnsbl.sorbs.net)
+                if [[ "$ip_a" == "127.0.0.10" ]]; then
+                    is_marked=1
+                elif [[ "$ip_a" =~ ^127\.0\.0\.([2-9]|1[1-9])$ ]]; then
+                    is_listed=1
+                else
+                    is_marked=1
+                fi ;;
+            dnsbl.dronebl.org)
+                if [[ "$ip_a" =~ ^127\.0\.0\.([2-9]|[12][0-9])$ ]]; then
+                    is_listed=1
+                else
+                    is_marked=1
+                fi ;;
+            rbl.efnetrbl.org)
+                if [[ "$ip_a" =~ ^127\.0\.0\.[1-5]$ ]]; then
+                    is_listed=1
+                else
+                    is_marked=1
+                fi ;;
+            tor.dan.me.uk)
+                is_marked=1 ;;
+            black.junkemailfilter.com)
+                case "$ip_a" in
+                    127.0.0.1)     is_clean_wl=1 ;;
+                    127.0.0.2)     is_listed=1 ;;
+                    *)             is_marked=1 ;;
+                esac ;;
+            dnsbl.spfbl.net)
+                case "$ip_a" in
+                    127.0.0.2|127.0.0.3) is_listed=1 ;;
+                    *)                   is_marked=1 ;;
+                esac ;;
+            *)
+                if [[ "$ip_a" =~ ^127\.0\.0\.[2-9]$ ]]; then
+                    is_listed=1
+                else
+                    is_marked=1
+                fi ;;
+        esac
+    done
+
+    if ((is_listed)); then
+        printf 'listed|%s\n' "$zone"
+    elif ((is_marked)); then
+        printf 'marked|%s\n' "$zone"
+    elif ((is_clean_wl)); then
+        printf 'clean|%s\n' "$zone"
+    else
+        printf 'clean|%s\n' "$zone"
+    fi
+}
+
 # Real non-intrusive ESMTP handshake via curl smtp:// (ephemeral source port, respects greet-pause, zero nc needed)
 smtp_handshake() {
     local stack="$1" proto="$2" host="$3" port="$4" ehlo="$5"
-    local out_txt
-    out_txt=$(curl_s "$stack" "${proto}://${host}:${port}/${ehlo}" -v --connect-timeout 4 --max-time 6 -X "NOOP" 2>&1 || true)
+    local out_txt rc=0
+    out_txt=$(curl_s "$stack" "${proto}://${host}:${port}/${ehlo}" -v --connect-timeout 4 --max-time 6 -X "NOOP" 2>&1) || rc=$?
 
-    # Pure Bash /dev/tcp fallback if local curl lacks smtp protocol support (direct mode only)
-    if [[ "$out_txt" == *"Protocol"*"not supported"* && -z "$RAW_PROXY" && "$proto" == "smtp" ]]; then
+    # Pure Bash /dev/tcp fallback if local curl lacks smtp protocol support (direct IPv4 unbound mode only)
+    if [[ "$out_txt" == *"Protocol"*"not supported"* && -z "$RAW_PROXY" && -z "$USE_NIC" && "$stack" == "4" && "$proto" == "smtp" ]]; then
+        rc=0
         out_txt=$(timeout 5 bash -c "
             exec 3<>/dev/tcp/${host}/${port} 2>/dev/null || exit 1
             IFS= read -r -t 3 b <&3 || true
@@ -5987,24 +8437,31 @@ smtp_handshake() {
                 [[ \"\$ln\" =~ ^[245][0-9][0-9][[:space:]] ]] && break
             done
             exec 3>&-
-        " 2>/dev/null || true)
+        " 2>/dev/null) || rc=$?
     fi
 
-    if [[ "$out_txt" =~ \<[[:space:]]250([-[:space:]]) ]]; then
+    if [[ "$out_txt" =~ \<[[:space:]]250([[:space:]]|$) ]]; then
         echo "ok"
-    elif [[ "$out_txt" =~ \<[[:space:]](421|450|451|452|550|553|554)([-[:space:]]) ]]; then
+    elif [[ "$out_txt" =~ \<[[:space:]](421|450|451|452|550|553|554)([-[:space:]]|$) ]]; then
         echo "reject"
-    elif [[ "$out_txt" =~ \<[[:space:]]220([-[:space:]]) ]]; then
-        echo "ok"
-    elif [[ "${out_txt,,}" =~ (socks5|not\ allowed\ by\ ruleset|proxy\ CONNECT\ aborted|received\ HTTP\ code\ 403\ from\ proxy) ]]; then
+    elif [[ "$out_txt" =~ \<[[:space:]]220([-[:space:]]|$) ]]; then
+        echo "banner"
+    elif [[ "${out_txt,,}" != *"socks5 request granted"* ]] && \
+         [[ "${out_txt,,}" =~ (not\ allowed\ by\ ruleset|connection\ not\ allowed|can\'t\ complete\ socks|socks[45].*(rejected|failed|refused)|proxy\ connect\ aborted|received\ http\ code\ [45][0-9][0-9]\ from\ proxy) ]]; then
         echo "proxy_deny"
+    elif ((rc == 6)); then
+        if [[ "$stack" == "6" && -n "$RAW_PROXY" && -n "$(resolve_a "$host")" ]]; then
+            echo "noipv6"
+        else
+            echo "dnserr"
+        fi
     else
         echo "block"
     fi
 }
 
 probe_mail_and_dnsbl() {
-    local stack="$1" ip="$2" ptr="$3" dir="$4"
+    local stack="$1" ip="$2" ptr="$3" dir="$4" ptr_db_ok="${5:-1}"
     if [[ $SKIP_MAIL -eq 1 ]]; then
         echo "skip" >"$dir/mail_local"
         return 0
@@ -6032,15 +8489,44 @@ probe_mail_and_dnsbl() {
             local name dom fb_mx
             IFS=':' read -r name dom fb_mx <<<"$entry"
             (
-                local mx=""
+                local mx="" mx_raw="" mx_dns_ok=0
                 if command -v dig >/dev/null 2>&1; then
-                    mx=$(dig +short +time=2 +tries=1 MX "$dom" 2>/dev/null | sort -n | awk 'NR==1{print $2}')
+                    mx_raw=$(dig +noall +comments +answer +time=2 +tries=1 MX "$dom" 2>/dev/null || true)
+                    [[ "$mx_raw" =~ status:[[:space:]]*(NOERROR|NXDOMAIN) ]] && mx_dns_ok=1
+                    mx=$(printf '%s\n' "$mx_raw" | awk '
+                        NF >= 5 && $(NF-3) == "IN" && $(NF-2) == "MX" && $(NF-1) ~ /^[0-9]+$/ { print $(NF-1), $NF; next }
+                        NF == 2 && $1 ~ /^[0-9]+$/ { print $1, $2 }
+                    ' | sort -n | awk 'NR==1{print $2}')
                     mx="${mx%.}"
+                    [[ "$mx" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || mx=""
+                    [[ -n "$mx" ]] && mx_dns_ok=1
+                else
+                    mx_dns_ok=1
                 fi
                 [[ -z "$mx" ]] && mx="$fb_mx"
                 local st="block"
                 if [[ -n "$mx" ]]; then
-                    st=$(smtp_handshake "$stack" "smtp" "$mx" "25" "$ehlo_host")
+                    if [[ "$stack" == "6" && -z "$RAW_PROXY" ]]; then
+                        if [[ -n "$(resolve_aaaa "$mx")" ]]; then
+                            st=$(smtp_handshake "$stack" "smtp" "$mx" "25" "$ehlo_host")
+                        elif [[ -n "$(resolve_a "$mx")" ]]; then
+                            st="noipv6"
+                        elif command -v dig >/dev/null 2>&1; then
+                            local aaaa_raw=""
+                            aaaa_raw=$(dig +noall +comments +answer +time=2 +tries=1 AAAA "$mx" 2>/dev/null || true)
+                            if [[ "$aaaa_raw" =~ status:[[:space:]]*(NOERROR|NXDOMAIN) ]]; then
+                                st="noipv6"
+                            else
+                                st="dnserr"
+                            fi
+                        else
+                            st="dnserr"
+                        fi
+                    elif ((mx_dns_ok == 0)) && [[ "$RAW_PROXY" != socks5h://* && -z "$(resolve_a "$mx")" ]]; then
+                        st="dnserr"
+                    else
+                        st=$(smtp_handshake "$stack" "smtp" "$mx" "25" "$ehlo_host")
+                    fi
                 fi
                 echo "$st" >"$dir/smtp_$name"
             ) &
@@ -6049,25 +8535,45 @@ probe_mail_and_dnsbl() {
 
     # 2. Mail rDNS / FCrDNS (Forward-Confirmed reverse DNS) validation
     (
-        if [[ -z "$ptr" ]]; then
-            echo "missing|" >"$dir/mail_fcrdns"
+        local eff_ptr="$ptr" rdns_status_ok=0
+        if [[ -z "$eff_ptr" ]] && command -v dig >/dev/null 2>&1; then
+            local ptr_raw=""
+            ptr_raw=$(dig +noall +comments +answer +time=2 +tries=1 -x "$ip" 2>/dev/null || true)
+            [[ "$ptr_raw" =~ status:[[:space:]]*(NOERROR|NXDOMAIN) ]] && rdns_status_ok=1
+            eff_ptr=$(printf '%s\n' "$ptr_raw" | awk '
+                NF >= 5 && $(NF-2) == "IN" && $(NF-1) == "PTR" { print $NF; exit }
+                NF == 1 && $1 !~ /^;/ && $1 ~ /^[A-Za-z0-9.-]+\.[A-Za-z]{2,}\.?$/ { print $1; exit }
+            ')
+            eff_ptr="${eff_ptr%.}"
+            [[ "$eff_ptr" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || eff_ptr=""
+        fi
+        if [[ -z "$eff_ptr" ]]; then
+            if ((rdns_status_ok == 1 || ptr_db_ok == 1)); then
+                echo "missing|" >"$dir/mail_fcrdns"
+            else
+                echo "unknown|" >"$dir/mail_fcrdns"
+            fi
         else
-            local clean_ptr="${ptr%.}" fwd_ips="" matched=0 is_dyn=0
+            local clean_ptr="${eff_ptr%.}" fwd_raw="" fwd_ips="" fwd_dns_ok=0 matched=0 is_dyn=0
             if [[ "${clean_ptr,,}" =~ (dynamic|dhcp|pool|broadband|adsl|cable|pppoe|in-addr\.arpa|ip6\.arpa) ]]; then
                 is_dyn=1
             fi
             if command -v dig >/dev/null 2>&1; then
-                if [[ "$stack" == "6" ]]; then
-                    fwd_ips=$(dig +short +time=2 +tries=1 AAAA "$clean_ptr" 2>/dev/null || true)
-                else
-                    fwd_ips=$(dig +short +time=2 +tries=1 A "$clean_ptr" 2>/dev/null || true)
-                fi
+                local q_rr="A"
+                [[ "$stack" == "6" ]] && q_rr="AAAA"
+                fwd_raw=$(dig +noall +comments +answer +time=2 +tries=1 "$q_rr" "$clean_ptr" 2>/dev/null || true)
+                [[ "$fwd_raw" =~ status:[[:space:]]*(NOERROR|NXDOMAIN) ]] && fwd_dns_ok=1
+                fwd_ips=$(printf '%s\n' "$fwd_raw" | awk -v q="$q_rr" '
+                    NF >= 5 && $(NF-2) == "IN" && $(NF-1) == q { print $NF; next }
+                    NF == 1 && $1 !~ /^;/ && ($1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || $1 ~ /^[0-9A-Fa-f:]+$/) { print $1 }
+                ')
             elif command -v getent >/dev/null 2>&1; then
                 fwd_ips=$(getent ahosts "$clean_ptr" 2>/dev/null | awk '{print $1}' || true)
+                [[ -n "$fwd_ips" ]] && fwd_dns_ok=1
             fi
             local fip
             for fip in $fwd_ips; do
-                if [[ "${fip,,}" == "${ip,,}" ]]; then
+                if same_canonical_ip "$fip" "$ip"; then
                     matched=1
                     break
                 fi
@@ -6076,6 +8582,8 @@ probe_mail_and_dnsbl() {
                 echo "pass|$clean_ptr" >"$dir/mail_fcrdns"
             elif [[ $matched -eq 1 && $is_dyn -eq 1 ]]; then
                 echo "dyn|$clean_ptr" >"$dir/mail_fcrdns"
+            elif [[ -z "$fwd_ips" && $fwd_dns_ok -eq 0 ]]; then
+                echo "unknown|$clean_ptr" >"$dir/mail_fcrdns"
             elif [[ $is_dyn -eq 1 ]]; then
                 echo "mismatch_dyn|$clean_ptr" >"$dir/mail_fcrdns"
             else
@@ -6086,7 +8594,8 @@ probe_mail_and_dnsbl() {
 
     # 3. External Mail IP Reputation Websites & Authoritative DNSBL (Dual-Stack IPv4 + IPv6)
     local rev_ip=""
-    local -a active_dnsbls=()
+    local -a active_dnsbls=() aux_fam=()
+    ((HAS_V4 == 1)) && [[ -z "$RAW_PROXY" ]] && aux_fam=(-4)
     if [[ "$stack" == "4" ]]; then
         rev_ip=$(awk -F. '{printf "%s.%s.%s.%s", $4, $3, $2, $1}' <<<"$ip")
         active_dnsbls=("${DNSBL_SERVERS[@]}")
@@ -6101,9 +8610,9 @@ probe_mail_and_dnsbl() {
         # 3a. MXToolbox Cloud Blacklist API (~60 mail RBLs; supports IPv4 & IPv6)
         (
             local mxt_tok mxt_html ok_cnt list_cnt list_names
-            mxt_tok=$(curl_aux -4 -fsS --max-time 4 "https://mxtoolbox.com/api/v1/user" -A "$UA_CHROME" | jq -r '.TempAuthKey // empty' 2>/dev/null || true)
+            mxt_tok=$(curl_aux "${aux_fam[@]}" -fsS --max-time 4 "https://mxtoolbox.com/api/v1/user" -A "$UA_CHROME" | jq -r '.TempAuthKey // empty' 2>/dev/null || true)
             if [[ -n "$mxt_tok" ]]; then
-                mxt_html=$(curl_aux -4 -fsS --max-time 7 -G "https://mxtoolbox.com/api/v1/Lookup" \
+                mxt_html=$(curl_aux "${aux_fam[@]}" -fsS --max-time 7 -G "https://mxtoolbox.com/api/v1/Lookup" \
                     --data-urlencode "command=blacklist" \
                     --data-urlencode "argument=${ip}" \
                     --data-urlencode "resultIndex=1" \
@@ -6111,9 +8620,11 @@ probe_mail_and_dnsbl() {
                     --data-urlencode "format=2" \
                     -H "TempAuthorization: $mxt_tok" -A "$UA_CHROME" | jq -r '.HTML_Value // empty' 2>/dev/null || true)
                 if [[ -n "$mxt_html" ]]; then
-                    ok_cnt=$(printf '%s' "$mxt_html" | grep -oE 'alt=.Status Ok.' | wc -l | tr -d ' ')
-                    list_cnt=$(printf '%s' "$mxt_html" | grep -o '&nbsp;LISTED</td>' | wc -l | tr -d ' ')
-                    list_names=$(printf '%s' "$mxt_html" | grep -oE '&nbsp;LISTED</td><td[^>]*><span class="bld_name">[^<]+' | sed -E 's/.*>//' | paste -sd ',' - || true)
+                    local mxt_clean
+                    mxt_clean=$(printf '%s' "$mxt_html" | sed -E 's/NOT([[:space:]]|&nbsp;)+LISTED//gi')
+                    ok_cnt=$(printf '%s' "$mxt_clean" | grep -oE 'alt=.Status Ok.' | wc -l | tr -d ' ')
+                    list_cnt=$(printf '%s' "$mxt_clean" | grep -oE '(&nbsp;|[[:space:]>])LISTED</td>' | wc -l | tr -d ' ')
+                    list_names=$(printf '%s' "$mxt_clean" | grep -oE '(&nbsp;|[[:space:]>])LISTED</td><td[^>]*><span class="bld_name">[^<]+' | sed -E 's/.*>//' | paste -sd ',' - || true)
                     local tot=$((ok_cnt + list_cnt))
                     if ((tot > 0)); then
                         echo "${list_cnt}|${tot}|${list_names}" >"$dir/web_mxtoolbox"
@@ -6124,51 +8635,57 @@ probe_mail_and_dnsbl() {
 
         # 3b. Blocklist.de Abuse/Mail Server Attack API (supports IPv4 & IPv6)
         (
-            local blde att rep
-            blde=$(curl_aux -4 -fsS --max-time 5 -G "https://api.blocklist.de/api.php" --data-urlencode "ip=${ip}")
-            if [[ "$blde" == *"attacks:"* ]]; then
-                att=$(printf '%s' "$blde" | grep -oE 'attacks:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1)
-                rep=$(printf '%s' "$blde" | grep -oE 'reports:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1)
-                echo "${att:-0}|${rep:-0}" >"$dir/web_blocklistde"
+            local blde att="" rep=""
+            blde=$(curl_aux "${aux_fam[@]}" -fsS --max-time 5 -G "https://api.blocklist.de/api.php" --data-urlencode "ip=${ip}")
+            if [[ "$blde" == *"attacks:"* && "$blde" == *"reports:"* ]]; then
+                att=$(printf '%s' "$blde" | grep -oE 'attacks:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1 || true)
+                rep=$(printf '%s' "$blde" | grep -oE 'reports:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n 1 || true)
+                if [[ "$att" =~ ^[0-9]+$ && "$rep" =~ ^[0-9]+$ ]]; then
+                    echo "${att}|${rep}" >"$dir/web_blocklistde"
+                fi
             fi
         ) &
 
         # 3c. StopForumSpam API (supports IPv4 & IPv6)
         (
             local sfs app freq
-            sfs=$(curl_aux -4 -fsS --max-time 5 -G "https://api.stopforumspam.org/api" --data-urlencode "ip=${ip}" --data-urlencode "json=")
-            if [[ -n "$sfs" && "$sfs" == *'"success":1'* ]]; then
+            sfs=$(curl_aux "${aux_fam[@]}" -fsS --max-time 5 -G "https://api.stopforumspam.org/api" --data-urlencode "ip=${ip}" --data-urlencode "json=")
+            if [[ -n "$sfs" ]] && jq -e 'type == "object" and .success == 1 and (.ip | type == "object") and (.ip.appears != null)' <<<"$sfs" >/dev/null 2>&1; then
                 app=$(jq -r '.ip.appears // 0' <<<"$sfs" 2>/dev/null || echo "0")
                 freq=$(jq -r '.ip.frequency // 0' <<<"$sfs" 2>/dev/null || echo "0")
                 echo "${app}|${freq}" >"$dir/web_sfs"
             fi
         ) &
 
-        # 3d. Spamhaus Direct Authoritative NS Query (bypasses 8.8.8.8/1.1.1.1 open-resolver block) + RFC 5782 DNSBLs
+        # 3d. Spamhaus Direct Authoritative NS Query (with safe local-resolver fallback) + RFC 5782 DNSBLs
         if command -v dig >/dev/null 2>&1; then
+            local tc_re='flags:[^;]*[[:space:]]tc([[:space:];]|$)'
             (
-                local sh_ans
-                sh_ans=$(dig +short +time=2 +tries=1 @a.gns.spamhaus.org "${rev_ip}.zen.spamhaus.org" A 2>/dev/null | grep -E '^127\.0\.0\.' | tr '\n' ',' | sed 's/,$//' || true)
-                if [[ -z "$sh_ans" ]]; then
-                    echo "clean|" >"$dir/web_spamhaus"
-                    echo "clean|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org"
-                else
-                    local -a tags=()
-                    local is_sbl_xbl=0
-                    [[ "$sh_ans" == *"127.0.0.2"* ]] && { tags+=("SBL"); is_sbl_xbl=1; }
-                    [[ "$sh_ans" == *"127.0.0.3"* ]] && { tags+=("CSS"); is_sbl_xbl=1; }
-                    [[ "$sh_ans" =~ 127\.0\.0\.[4-7] ]] && { tags+=("XBL"); is_sbl_xbl=1; }
-                    [[ "$sh_ans" =~ 127\.0\.0\.1[01] ]] && tags+=("PBL")
-                    local tag_str
-                    tag_str=$(IFS='+'; echo "${tags[*]}")
-                    if [[ $is_sbl_xbl -eq 1 ]]; then
-                        echo "listed|${tag_str:-ZEN}" >"$dir/web_spamhaus"
-                        echo "listed|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org"
-                    else
-                        echo "pbl|${tag_str:-PBL}" >"$dir/web_spamhaus"
-                        echo "marked|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org"
-                    fi
+                local sh_raw sh_verdict sh_st sh_tag
+                sh_raw=$(dig +noall +comments +answer +time=2 +tries=1 @a.gns.spamhaus.org "${rev_ip}.zen.spamhaus.org" A 2>/dev/null || true)
+                if [[ "$sh_raw" =~ $tc_re ]]; then
+                    sh_raw=$(dig +tcp +noall +comments +answer +time=2 +tries=1 @a.gns.spamhaus.org "${rev_ip}.zen.spamhaus.org" A 2>/dev/null || true)
                 fi
+                sh_verdict=$(classify_dnsbl_dig_output "zen.spamhaus.org" "$sh_raw")
+                if [[ "$sh_verdict" == "skip|"* ]]; then
+                    sh_raw=$(dig +noall +comments +answer +time=2 +tries=1 "${rev_ip}.zen.spamhaus.org" A 2>/dev/null || true)
+                    if [[ "$sh_raw" =~ $tc_re ]]; then
+                        sh_raw=$(dig +tcp +noall +comments +answer +time=2 +tries=1 "${rev_ip}.zen.spamhaus.org" A 2>/dev/null || true)
+                    fi
+                    sh_verdict=$(classify_dnsbl_dig_output "zen.spamhaus.org" "$sh_raw")
+                fi
+                IFS='|' read -r sh_st sh_tag <<<"$sh_verdict"
+                case "$sh_st" in
+                    clean)
+                        echo "clean|" >"$dir/web_spamhaus"
+                        echo "clean|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org" ;;
+                    listed)
+                        echo "listed|${sh_tag:-ZEN}" >"$dir/web_spamhaus"
+                        echo "listed|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org" ;;
+                    marked)
+                        echo "pbl|${sh_tag:-PBL}" >"$dir/web_spamhaus"
+                        echo "marked|zen.spamhaus.org" >"$dir/bl_zen.spamhaus.org" ;;
+                esac
             ) &
 
             local bl
@@ -6176,19 +8693,17 @@ probe_mail_and_dnsbl() {
                 bl="${bl// /}"
                 [[ -z "$bl" || "$bl" == "zen.spamhaus.org" ]] && continue
                 (
-                    local ans
-                    ans=$(dig +short +time=2 +tries=1 "${rev_ip}.${bl}" A 2>/dev/null | head -n 1)
-                    if [[ "$ans" =~ ^127\.255\.255\. ]]; then
-                        : # Open resolver query refused — omit from active count
-                    elif [[ -z "$ans" ]]; then
-                        echo "clean|$bl" >"$dir/bl_${bl}"
-                    elif [[ "$ans" == "127.0.0.2" ]]; then
-                        echo "listed|$bl" >"$dir/bl_${bl}"
-                    elif [[ "$ans" =~ ^127\. ]]; then
-                        echo "marked|$bl" >"$dir/bl_${bl}"
-                    else
-                        echo "clean|$bl" >"$dir/bl_${bl}"
+                    local raw_out verdict bst
+                    raw_out=$(dig +noall +comments +answer +time=2 +tries=1 "${rev_ip}.${bl}" A 2>/dev/null || true)
+                    if [[ "$raw_out" =~ $tc_re ]]; then
+                        raw_out=$(dig +tcp +noall +comments +answer +time=2 +tries=1 "${rev_ip}.${bl}" A 2>/dev/null || true)
                     fi
+                    verdict=$(classify_dnsbl_dig_output "$bl" "$raw_out")
+                    bst="${verdict%%|*}"
+                    case "$bst" in
+                        clean|marked|listed)
+                            echo "${bst}|${bl}" >"$dir/bl_${bl}" ;;
+                    esac
                 ) &
             done
         fi
@@ -6197,23 +8712,35 @@ probe_mail_and_dnsbl() {
 
     # Summarize overall Port 25 outbound status from MX handshake results
     if [[ ! -f "$dir/mail_local" ]]; then
-        local n_ok=0 n_rej=0 n_px=0 entry name st
+        local n_ok=0 n_rej=0 n_ban=0 n_px=0 n_blk=0 n_no6=0 n_dns=0 entry name st
         for entry in "${MAIL_PROVIDERS[@]}"; do
             name="${entry%%:*}"
             st=""
             [[ -f "$dir/smtp_$name" ]] && st=$(cat "$dir/smtp_$name")
             case "$st" in
-                ok)         ((n_ok++)) ;;
-                reject)     ((n_rej++)) ;;
-                proxy_deny) ((n_px++)) ;;
+                ok)         ((++n_ok)) ;;
+                reject)     ((++n_rej)) ;;
+                banner)     ((++n_ban)) ;;
+                proxy_deny) ((++n_px)) ;;
+                noipv6)     ((++n_no6)) ;;
+                dnserr)     ((++n_dns)) ;;
+                *)          ((++n_blk)) ;;
             esac
         done
         if ((n_ok > 0)); then
             echo "ok" >"$dir/mail_local"
         elif ((n_rej > 0)); then
             echo "reject" >"$dir/mail_local"
+        elif ((n_ban > 0)); then
+            echo "banner" >"$dir/mail_local"
         elif ((n_px > 0)) && [[ -n "$RAW_PROXY" ]]; then
             echo "proxy_deny" >"$dir/mail_local"
+        elif ((n_blk > 0)); then
+            echo "block" >"$dir/mail_local"
+        elif ((n_no6 > 0)); then
+            echo "noipv6" >"$dir/mail_local"
+        elif ((n_dns > 0)); then
+            echo "dnserr" >"$dir/mail_local"
         else
             echo "block" >"$dir/mail_local"
         fi
@@ -6222,586 +8749,51 @@ probe_mail_and_dnsbl() {
 
 # ==============================================================================
 # Score Bar Renderer (xykt/IPQuality Visual Style)
-# ==============================================================================
-render_score_bar() {
-    local label="$1" disp_txt="$2" val="$3" p3="$4" p4="$5" p5="$6" lbl_w="$7" risk_txt="$8"
-    local lbl_pad=$((16 - lbl_w))
-    ((lbl_pad < 1)) && lbl_pad=1
 
-    local bar_len
-    if ((val >= p4)); then
-        local denom=$((p5 - p4))
-        ((denom <= 0)) && denom=1
-        bar_len=$((33 + 14 * (val - p4) / denom))
-    elif ((val >= p3)); then
-        local denom=$((p4 - p3))
-        ((denom <= 0)) && denom=1
-        bar_len=$((17 + 15 * (val - p3) / denom))
-    elif ((val >= 0)); then
-        ((p3 <= 0)) && p3=1
-        bar_len=$((3 + 13 * val / p3))
+# Pure multi-DB IP ownership classifier (returns: dual_isp | isp | single_isp_hosting | enterprise | hosting | unknown)
+# Requires positive attribution evidence; never defaults zero-data responses or pure Edu/Gov/Org networks to hosting.
+classify_ip_ownership() {
+    local res_u="${1:-0}" host_u="${2:-0}" ent_u="${3:-0}"
+    local com_isp="${4:-0}" com_host="${5:-0}" com_ent="${6:-0}"
+    local srv_y="${7:-0}" srv_n="${8:-0}" dual_pairs="${9:-0}"
+    local dual_isp="${10:-}" ippure_res="${11:-}" net_type="${12:-}" lease_matched="${13:-}" c_isp="${14:-0}"
+
+    local has_res_signal=0 has_host_signal=0 has_ent_signal=0 is_majority_host=0
+    if ((res_u > 0)) || [[ "$ippure_res" == "true" || "$net_type" == "consumer_isp_likely" ]]; then
+        has_res_signal=1
+    fi
+    if ((host_u > 0 || com_host > 0 || srv_y > 0)) || \
+       [[ "$ippure_res" == "false" || "$lease_matched" == "true" || "$dual_isp" == "single_isp_hosting" ]]; then
+        has_host_signal=1
+    fi
+    if ((ent_u > 0 || com_ent > 0)); then
+        has_ent_signal=1
+    fi
+    if ((host_u > res_u)) || \
+       ((host_u == res_u && host_u > 0 && com_host > com_isp)) || \
+       ((srv_y > 0 && srv_y >= srv_n && host_u >= 1)) || \
+       [[ "$lease_matched" == "true" && ( $host_u -ge 1 || $com_host -ge 1 || $srv_y -ge 1 ) ]]; then
+        is_majority_host=1
+    fi
+
+    if [[ "$lease_matched" != "true" && $is_majority_host -eq 0 ]] && ((com_isp > com_host)) && \
+       { [[ "$dual_isp" == "dual_isp" ]] || { [[ -z "$dual_isp" ]] && ((dual_pairs >= 2 || (dual_pairs >= 1 && res_u > host_u))); }; }; then
+        printf 'dual_isp\n'
+    elif [[ $has_res_signal -eq 1 && $is_majority_host -eq 0 ]] && ((res_u > host_u || srv_n > srv_y)); then
+        printf 'isp\n'
+    elif [[ "$dual_isp" == "single_isp_hosting" ]] || { [[ "$lease_matched" == "true" && "$c_isp" == "1" ]]; }; then
+        printf 'single_isp_hosting\n'
+    elif ((is_majority_host == 0 && has_host_signal == 0 && has_ent_signal == 1)); then
+        printf 'enterprise\n'
+    elif ((has_host_signal == 1 || is_majority_host == 1)); then
+        printf 'hosting\n'
     else
-        bar_len=3
-    fi
-    local txt_len=${#disp_txt}
-    ((bar_len < txt_len + 2)) && bar_len=$((txt_len + 2))
-    ((bar_len > 47)) && bar_len=47
-
-    local pad_len=$((bar_len - txt_len - 1))
-    ((pad_len < 0)) && pad_len=0
-    local bar_str
-    bar_str="$(printf '%*s' "$pad_len" '')${disp_txt}|"
-
-    local t_green="${bar_str:0:16}"
-    local t_yellow="" t_red=""
-    ((bar_len > 16)) && t_yellow="${bar_str:16:16}"
-    ((bar_len > 32)) && t_red="${bar_str:32:bar_len-32}"
-
-    printf "${Font_Cyan}%s${L[s3_colon]}${Font_Suffix}%*s${Font_White}${Font_B}${Back_Green}%s${Back_Yellow}%s${Back_Red}%s${Font_Suffix} %b\n" \
-        "$label" "$lbl_pad" "" "$t_green" "$t_yellow" "$t_red" "$risk_txt"
-}
-
-# Helper to read key=value from probe file
-kv_get() {
-    local file="$1" key="$2"
-    [[ -f "$file" ]] || return 0
-    sed -n "s/^${key}=//p" "$file" | head -n 1
-}
-
-# ==============================================================================
-# Stage 5: Zero-Dependency ANSI-to-SVG Renderer & Lossless PNG Upload
-# ==============================================================================
-render_report_svg() {
-    local win_title="$1" out_svg="$2"
-    LC_ALL=C awk -v TITLE="$win_title" '
-    BEGIN {
-        for (i = 1; i < 256; i++) {
-            ord[sprintf("%c", i)] = i
-        }
-        CELL_W = 8.4
-        ROW_H = 22
-        PAD_X = 24
-        PAD_TOP = 50
-        PAD_BOT = 20
-        OUTER_M = 12
-        MAX_COLS = 72
-        HLINE_CH = sprintf("%c%c%c", 226, 148, 128)
-        FF = "ui-monospace, JetBrains Mono, Fira Code, Cascadia Mono, SF Mono, Menlo, Consolas, Liberation Mono, PingFang SC, Hiragino Sans GB, Microsoft YaHei, Noto Sans CJK SC, monospace"
-        n_lines = 0
-        clip_id = 0
-    }
-    function xml_esc(s,   r) {
-        r = s
-        gsub(/&/, "\\&amp;", r)
-        gsub(/</, "\\&lt;", r)
-        gsub(/>/, "\\&gt;", r)
-        gsub(/"/, "\\&quot;", r)
-        return r
-    }
-    function char_step(s, idx, slen,   b1, b2, b3) {
-        b1 = ord[substr(s, idx, 1)] + 0
-        if (b1 < 32 || b1 == 127) { STEP_LEN = 1; STEP_W = (b1 == 9 ? 1 : 0); return }
-        if (b1 < 128) { STEP_LEN = 1; STEP_W = 1; return }
-        if (b1 >= 192 && b1 < 224) {
-            STEP_LEN = (idx + 1 <= slen ? 2 : 1)
-            b2 = (STEP_LEN == 2 ? ord[substr(s, idx + 1, 1)] + 0 : 0)
-            STEP_W = (b1 == 204 || (b1 == 205 && b2 < 176)) ? 0 : 1
-            return
-        }
-        if (b1 >= 224 && b1 < 240) {
-            if (idx + 2 > slen) { STEP_LEN = 1; STEP_W = 1; return }
-            STEP_LEN = 3
-            b2 = ord[substr(s, idx + 1, 1)] + 0
-            b3 = ord[substr(s, idx + 2, 1)] + 0
-            if ((b1 == 226 && b2 == 128 && b3 >= 139 && b3 <= 143) ||
-                (b1 == 239 && b2 == 184 && b3 <= 143) ||
-                (b1 == 239 && b2 == 187 && b3 == 191)) { STEP_W = 0; return }
-            if ((b1 == 225 && (b2 == 132 || (b2 == 133 && b3 <= 159))) ||
-                (b1 == 226 && b2 >= 186) ||
-                (b1 >= 227 && b1 <= 233) ||
-                (b1 == 234 && (b2 <= 147 || b2 >= 176)) ||
-                (b1 >= 235 && b1 <= 236) ||
-                (b1 == 237 && b2 <= 158) ||
-                (b1 == 239 && ((b2 >= 164 && b2 <= 171) ||
-                               (b2 == 184 && b3 >= 144) ||
-                               (b2 == 185 && b3 <= 175) ||
-                               (b2 == 188 && b3 >= 129) ||
-                               (b2 == 189 && b3 <= 160) ||
-                               (b2 == 191 && b3 >= 160 && b3 <= 166)))) {
-                STEP_W = 2; return
-            }
-            STEP_W = 1; return
-        }
-        if (b1 >= 240) {
-            STEP_LEN = (idx + 3 <= slen ? 4 : 1)
-            STEP_W = 2; return
-        }
-        STEP_LEN = 1; STEP_W = 1
-    }
-    function line_cols(s,   slen, idx, col, b1, j, ch) {
-        slen = length(s)
-        idx = 1; col = 0
-        while (idx <= slen) {
-            b1 = ord[substr(s, idx, 1)] + 0
-            if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
-                j = idx + 2
-                while (j <= slen) {
-                    ch = substr(s, j, 1)
-                    if ((ch >= "0" && ch <= "9") || ch == ";") j++
-                    else break
-                }
-                idx = j + 1
-                continue
-            }
-            char_step(s, idx, slen)
-            col += STEP_W
-            idx += STEP_LEN
-        }
-        return col
-    }
-    {
-        line = $0
-        gsub(/\r$/, "", line)
-        lines[++n_lines] = line
-    }
-    END {
-        while (n_lines > 0 && lines[n_lines] ~ /^[[:space:]]*$/) {
-            n_lines--
-        }
-        eff_cols = MAX_COLS
-        for (ln = 1; ln <= n_lines; ln++) {
-            lc = line_cols(lines[ln])
-            if (lc > eff_cols) eff_cols = lc
-        }
-        card_w = int(PAD_X * 2 + eff_cols * CELL_W + 0.5)
-        card_h = PAD_TOP + n_lines * ROW_H + PAD_BOT
-        svg_w = card_w + OUTER_M * 2
-        svg_h = card_h + OUTER_M * 2
-
-        printf "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", svg_w, svg_h, svg_w, svg_h
-        printf "<rect width=\"%d\" height=\"%d\" fill=\"#0b0f19\"/>\n", svg_w, svg_h
-        printf "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"10\" ry=\"10\" fill=\"#111827\" stroke=\"#1f2937\" stroke-width=\"1\"/>\n", OUTER_M, OUTER_M, card_w, card_h
-        printf "<path d=\"M %d %d Q %d %d %d %d L %d %d Q %d %d %d %d L %d %d L %d %d Z\" fill=\"#182235\"/>\n", \
-            OUTER_M, OUTER_M + 10, OUTER_M, OUTER_M, OUTER_M + 10, OUTER_M, \
-            OUTER_M + card_w - 10, OUTER_M, OUTER_M + card_w, OUTER_M, OUTER_M + card_w, OUTER_M + 10, \
-            OUTER_M + card_w, OUTER_M + 34, OUTER_M, OUTER_M + 34
-        printf "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#1f2937\" stroke-width=\"1\"/>\n", OUTER_M, OUTER_M + 34, OUTER_M + card_w, OUTER_M + 34
-        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#ff5f56\"/>\n", OUTER_M + 20, OUTER_M + 17
-        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#ffbd2e\"/>\n", OUTER_M + 38, OUTER_M + 17
-        printf "<circle cx=\"%d\" cy=\"%d\" r=\"5.5\" fill=\"#27c93f\"/>\n", OUTER_M + 56, OUTER_M + 17
-        if (TITLE != "") {
-            printf "<text x=\"%.1f\" y=\"%d\" font-family=\"%s\" font-size=\"12\" fill=\"#94a3b8\" text-anchor=\"middle\">%s</text>\n", \
-                OUTER_M + card_w / 2.0, OUTER_M + 21, FF, xml_esc(TITLE)
-        }
-
-        base_x = OUTER_M + PAD_X
-        hdr_end = 0
-        if (n_lines >= 4 && lines[1] ~ /^#+$/) {
-            for (hln = 2; hln <= 6 && hln <= n_lines; hln++) {
-                if (lines[hln] ~ /^#+$/) { hdr_end = hln; break }
-            }
-        }
-        if (hdr_end > 2) {
-            hy = OUTER_M + PAD_TOP + 12.0
-            hh = (hdr_end - 1) * ROW_H - 1.5
-            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"7\" ry=\"7\" fill=\"#162033\" stroke=\"#26354d\" stroke-width=\"1\"/>\n", \
-                base_x - 8.0, hy, eff_cols * CELL_W + 16.0, hh
-        }
-
-        for (ln = 1; ln <= n_lines; ln++) {
-            if (hdr_end > 2 && (ln == 1 || ln == hdr_end)) continue
-            s = lines[ln]
-            row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
-            if (s ~ /^=+$/) {
-                printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"#26354d\" stroke-width=\"1.2\"/>\n", \
-                    base_x, row_y + 10.5, base_x + eff_cols * CELL_W, row_y + 10.5
-                continue
-            }
-            slen = length(s)
-            n_ch = 0
-            col = 0
-            fg = ""; bg = ""; bold = 0; dim = 0; italic = 0
-
-            idx = 1
-            while (idx <= slen) {
-                b1 = ord[substr(s, idx, 1)]
-                if (b1 == 27 && substr(s, idx + 1, 1) == "[") {
-                    j = idx + 2
-                    seq = ""
-                    while (j <= slen) {
-                        ch = substr(s, j, 1)
-                        if ((ch >= "0" && ch <= "9") || ch == ";") {
-                            seq = seq ch
-                            j++
-                        } else {
-                            break
-                        }
-                    }
-                    end_c = (j <= slen ? substr(s, j, 1) : "")
-                    if (end_c == "m") {
-                        if (seq == "" || seq == "0") {
-                            fg = ""; bg = ""; bold = 0; dim = 0; italic = 0
-                        } else {
-                            np = split(seq, parts, ";")
-                            for (p = 1; p <= np; p++) {
-                                code = parts[p] + 0
-                                if (code == 0) { fg = ""; bg = ""; bold = 0; dim = 0; italic = 0 }
-                                else if (code == 1) bold = 1
-                                else if (code == 2) dim = 1
-                                else if (code == 3) italic = 1
-                                else if (code == 31) fg = "#f87171"
-                                else if (code == 32) fg = "#34d399"
-                                else if (code == 33) fg = "#fbbf24"
-                                else if (code == 36) fg = "#38bdf8"
-                                else if (code == 37) fg = "#f8fafc"
-                                else if (code == 41) bg = "#dc2626"
-                                else if (code == 42) bg = "#059669"
-                                else if (code == 43) bg = "#d97706"
-                            }
-                        }
-                    }
-                    idx = j + 1
-                    continue
-                }
-
-                char_step(s, idx, slen)
-                blen = STEP_LEN
-                cw = STEP_W
-
-                n_ch++
-                c_ch[n_ch] = substr(s, idx, blen)
-                c_col[n_ch] = col
-                c_w[n_ch] = cw
-                c_fg[n_ch] = fg
-                c_bg[n_ch] = bg
-                c_b[n_ch] = bold
-                c_d[n_ch] = dim
-                c_i[n_ch] = italic
-                col += cw
-                idx += blen
-            }
-
-            row_y = OUTER_M + PAD_TOP + (ln - 1) * ROW_H
-            text_y = row_y + 15.5
-
-            if (hdr_end > 2 && ln > 1 && ln < hdr_end) {
-                h1 = 1
-                while (h1 <= n_ch && c_ch[h1] == " ") h1++
-                h2 = n_ch
-                while (h2 >= h1 && c_ch[h2] == " ") h2--
-                if (h1 <= h2) {
-                    printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" text-anchor=\"middle\" xml:space=\"preserve\">", \
-                        OUTER_M + card_w / 2.0, text_y, FF
-                    hk = h1
-                    while (hk <= h2) {
-                        hfg = (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0")
-                        hb = c_b[hk]
-                        htok = ""
-                        while (hk <= h2 && (c_fg[hk] != "" ? c_fg[hk] : "#e2e8f0") == hfg && c_b[hk] == hb) {
-                            htok = htok c_ch[hk]
-                            hk++
-                        }
-                        hw_attr = (hb ? " font-weight=\"700\"" : "")
-                        printf "<tspan fill=\"%s\"%s>%s</tspan>", hfg, hw_attr, xml_esc(htok)
-                    }
-                    printf "</text>\n"
-                }
-                continue
-            }
-
-            # Pass 1: Background runs (Section 3 score bars vs rounded pill badges)
-            k = 1
-            while (k <= n_ch) {
-                if (c_bg[k] == "") { k++; continue }
-                sa = k
-                n_segs = 0
-                while (k <= n_ch && c_bg[k] != "") {
-                    cur_bg = c_bg[k]
-                    n_segs++
-                    seg_a[n_segs] = k
-                    seg_bg[n_segs] = cur_bg
-                    while (k <= n_ch && c_bg[k] == cur_bg) k++
-                    seg_b[n_segs] = k - 1
-                }
-                sb = k - 1
-                is_bar = (n_segs > 1 || c_ch[sb] == "|")
-
-                if (is_bar) {
-                    bar_x = base_x + c_col[sa] * CELL_W
-                    bar_w = (c_col[sb] + c_w[sb] - c_col[sa]) * CELL_W
-                    if (n_segs == 1) {
-                        printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" rx=\"3\" ry=\"3\" fill=\"%s\"/>\n", \
-                            bar_x, row_y + 3.0, bar_w, seg_bg[1]
-                    } else {
-                        clip_id++
-                        printf "<clipPath id=\"bclip%d\"><rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" rx=\"3\" ry=\"3\"/></clipPath>\n", \
-                            clip_id, bar_x, row_y + 3.0, bar_w
-                        printf "<g clip-path=\"url(#bclip%d)\">\n", clip_id
-                        for (sg = 1; sg <= n_segs; sg++) {
-                            rx_x = base_x + c_col[seg_a[sg]] * CELL_W
-                            rx_w = (c_col[seg_b[sg]] + c_w[seg_b[sg]] - c_col[seg_a[sg]]) * CELL_W
-                            printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"16\" fill=\"%s\"/>\n", \
-                                rx_x, row_y + 3.0, rx_w, seg_bg[sg]
-                        }
-                        printf "</g>\n"
-                    }
-                    t = sa
-                    while (t <= sb) {
-                        if (c_ch[t] == " ") { t++; continue }
-                        ts = t
-                        tok = ""
-                        while (t <= sb && c_ch[t] != " ") {
-                            tok = tok c_ch[t]
-                            t++
-                        }
-                        te = t - 1
-                        tfg = (c_fg[ts] != "" ? c_fg[ts] : "#f8fafc")
-                        w_attr = (c_b[ts] ? " font-weight=\"700\"" : "")
-                        i_attr = (c_i[ts] ? " font-style=\"italic\"" : "")
-                        if (c_ch[te] == "|") {
-                            tx = base_x + (c_col[te] + c_w[te]) * CELL_W - 1.0
-                            anc = " text-anchor=\"end\""
-                        } else if (ts == sa) {
-                            tx = base_x + c_col[ts] * CELL_W + 2.0
-                            anc = ""
-                        } else if (te == sb) {
-                            tx = base_x + (c_col[te] + c_w[te]) * CELL_W - 2.0
-                            anc = " text-anchor=\"end\""
-                        } else {
-                            tx = base_x + (c_col[ts] + c_col[te] + c_w[te]) / 2.0 * CELL_W
-                            anc = " text-anchor=\"middle\""
-                        }
-                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\"%s%s fill=\"%s\"%s>%s</text>\n", \
-                            tx, text_y, FF, w_attr, i_attr, tfg, anc, xml_esc(tok)
-                    }
-                } else {
-                    rx_x = base_x + c_col[sa] * CELL_W
-                    rx_w = (c_col[sb] + c_w[sb] - c_col[sa]) * CELL_W
-                    printf "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"17\" rx=\"3.5\" ry=\"3.5\" fill=\"%s\"/>\n", \
-                        rx_x, row_y + 2.5, rx_w, seg_bg[1]
-                    t1 = sa
-                    while (t1 <= sb && c_ch[t1] == " ") t1++
-                    t2 = sb
-                    while (t2 >= t1 && c_ch[t2] == " ") t2--
-                    if (t1 <= t2) {
-                        tok = ""
-                        for (t = t1; t <= t2; t++) tok = tok c_ch[t]
-                        tfg = (c_fg[t1] != "" ? c_fg[t1] : "#f8fafc")
-                        i_attr = (c_i[t1] ? " font-style=\"italic\"" : "")
-                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-weight=\"700\"%s fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
-                            rx_x + rx_w / 2.0, text_y, FF, i_attr, tfg, xml_esc(tok)
-                    }
-                }
-            }
-
-            # Pass 2a: Italic table column headers (bg == "" && c_i == 1)
-            first_ic = 0
-            for (q = 1; q <= n_ch; q++) {
-                if (c_bg[q] == "" && c_i[q] == 1) { first_ic = q; break }
-            }
-            if (first_ic > 0) {
-                ic_col = c_col[first_ic]
-                ic_fg = (c_fg[first_ic] != "" ? c_fg[first_ic] : "#38bdf8")
-                if (ic_col == 9 || ic_col == 11) {
-                    stride = (ic_col == 9 ? 9 : 10)
-                    cw_box = (ic_col == 9 ? 8 : 10)
-                    max_m = (ic_col == 9 ? 6 : 5)
-                    for (m = 0; m <= max_m; m++) {
-                        cs = ic_col + stride * m
-                        ce = cs + cw_box
-                        q1 = 0; q2 = 0
-                        for (q = first_ic; q <= n_ch; q++) {
-                            if (c_bg[q] == "" && c_i[q] == 1 && c_col[q] >= cs && c_col[q] < ce && c_ch[q] != " ") {
-                                if (q1 == 0) q1 = q
-                                q2 = q
-                            }
-                        }
-                        if (q1 > 0) {
-                            tok = ""
-                            for (q = q1; q <= q2; q++) tok = tok c_ch[q]
-                            printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-style=\"italic\" fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
-                                base_x + (cs + cw_box / 2.0) * CELL_W, text_y, FF, ic_fg, xml_esc(tok)
-                        }
-                    }
-                } else {
-                    q = first_ic
-                    while (q <= n_ch) {
-                        if (c_bg[q] != "" || c_i[q] == 0 || c_ch[q] == " ") { q++; continue }
-                        qs = q; tok = ""
-                        while (q <= n_ch && c_bg[q] == "" && c_i[q] == 1 && c_ch[q] != " ") {
-                            tok = tok c_ch[q]; q++
-                        }
-                        qe = q - 1
-                        printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\" font-style=\"italic\" fill=\"%s\" text-anchor=\"middle\">%s</text>\n", \
-                            base_x + (c_col[qs] + c_col[qe] + c_w[qe]) / 2.0 * CELL_W, text_y, FF, ic_fg, xml_esc(tok)
-                    }
-                }
-            }
-
-            # Pass 2b: Non-italic foreground tokens (bg == "" && c_i == 0)
-            k = 1
-            while (k <= n_ch) {
-                if (c_bg[k] != "" || c_i[k] != 0 || c_ch[k] == " ") { k++; continue }
-                ts = k
-                orig_fg = c_fg[k]
-                tb = c_b[k]; td = c_d[k]
-                tok = ""
-                te = k
-                while (k <= n_ch && c_bg[k] == "" && c_i[k] == 0 && c_fg[k] == orig_fg && c_b[k] == tb && c_d[k] == td) {
-                    if (c_ch[k] == " ") {
-                        if (k + 1 <= n_ch && c_ch[k + 1] != " " && c_bg[k + 1] == "" && c_i[k + 1] == 0 && c_fg[k + 1] == orig_fg && c_b[k + 1] == tb && c_d[k + 1] == td) {
-                            tok = tok " "
-                            k++
-                            continue
-                        } else {
-                            break
-                        }
-                    }
-                    tok = tok c_ch[k]
-                    te = k
-                    k++
-                }
-                sc = c_col[ts]
-                ec = c_col[te] + c_w[te]
-                tmp_hl = tok
-                gsub(HLINE_CH, "", tmp_hl)
-                if (length(tok) >= 6 && tmp_hl == "") {
-                    lx1 = base_x + sc * CELL_W + (sc > 9 ? -10.0 : 2.0)
-                    printf "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"1.2\"/>\n", \
-                        lx1, row_y + 10.5, base_x + ec * CELL_W, row_y + 10.5, (sc == 9 ? "#1f2937" : "#28374e")
-                    continue
-                }
-                if (tok ~ /^#+$/ || tok ~ /^=+$/) {
-                    tfg = "#475569"
-                } else if (td) {
-                    tfg = "#64748b"
-                } else if (orig_fg != "") {
-                    tfg = orig_fg
-                } else {
-                    tfg = "#e2e8f0"
-                }
-                w_attr = (tb ? " font-weight=\"700\"" : "")
-                is_cell_tok = (tok == "是" || tok == "否" || tok == "无" || tok == "Yes" || tok == "No" || tok == "N/A" || tok == "-" ||
-                               (tok ~ /^\[[A-Z0-9]{2,3}\]$/ && ts >= 3 && c_ch[ts - 1] == " " && c_ch[ts - 2] == " "))
-                if (is_cell_tok) {
-                    tx = base_x + (sc + ec) / 2.0 * CELL_W
-                    anc = " text-anchor=\"middle\""
-                } else {
-                    tx = base_x + sc * CELL_W
-                    anc = ""
-                }
-                printf "<text x=\"%.1f\" y=\"%.1f\" font-family=\"%s\" font-size=\"14\"%s fill=\"%s\"%s>%s</text>\n", \
-                    tx, text_y, FF, w_attr, tfg, anc, xml_esc(tok)
-            }
-        }
-        printf "</svg>\n"
-    }' >"$out_svg"
-}
-
-upload_report_image() {
-    local svg_path="$1"
-    [[ -s "$svg_path" ]] || { rm -f "$svg_path"; return 0; }
-
-    local png_path="${svg_path%.svg}.png"
-    local pv_api="https://api.pixelvault.dev/v1/images"
-    local fi_api="https://freeimage.host/api/1/upload?key=6d207e02198a847aa98d0a2a901485a5"
-    local bee_api="https://beeimg.com/api/upload/file/json/"
-    local pomf_api="https://pomf2.lain.la/upload.php"
-    local -a net_args=()
-    if [[ -n "$RAW_PROXY" ]]; then
-        [[ -n "$USE_NIC" ]] && net_args+=(--interface "$USE_NIC")
-        net_args+=(-x "$PROXY_REMOTE")
-    elif [[ -n "$USE_NIC" ]]; then
-        net_args=(--noproxy '*' --interface "$USE_NIC")
-    fi
-
-    _img_curl() {
-        local out=""
-        if ((${#net_args[@]} > 0)); then
-            out=$(curl -q -A "$UA_CHROME" "${net_args[@]}" "$@" 2>/dev/null || true)
-        fi
-        if [[ -z "$out" ]]; then
-            out=$(curl -q -A "$UA_CHROME" "$@" 2>/dev/null || true)
-        fi
-        printf '%s' "$out"
-    }
-
-    # 1. Transient SVG upload for zero-dependency CJK-safe PNG rasterization
-    local pv_resp pv_id="" pv_url="" pv_del=""
-    pv_resp=$(_img_curl -fsS --max-time 18 -F "file=@${svg_path};type=image/svg+xml" "$pv_api")
-    if [[ -n "$pv_resp" ]]; then
-        pv_id=$(jq -r '.data.id // empty' <<<"$pv_resp" 2>/dev/null || true)
-        pv_url=$(jq -r '.data.url // empty' <<<"$pv_resp" 2>/dev/null || true)
-        pv_del=$(jq -r '.data.delete_token // empty' <<<"$pv_resp" 2>/dev/null || true)
-    fi
-
-    # 2. Rasterize SVG -> lossless PNG via wsrv.nl (cloud libvips/librsvg with CJK fonts)
-    local png_ok=0
-    if [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then
-        local enc_url wsrv_url png_hdr=""
-        enc_url=$(jq -rn --arg u "$pv_url" '$u|@uri' 2>/dev/null || true)
-        wsrv_url="https://wsrv.nl/?url=${enc_url}&output=png"
-        if ((${#net_args[@]} > 0)); then
-            curl -q -A "$UA_CHROME" "${net_args[@]}" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
-        fi
-        if [[ ! -s "$png_path" ]]; then
-            curl -q -A "$UA_CHROME" -fsS --max-time 20 "$wsrv_url" -o "$png_path" 2>/dev/null || true
-        fi
-        if [[ -s "$png_path" ]]; then
-            png_hdr=$(od -An -N4 -tx1 "$png_path" 2>/dev/null | tr -d ' \n' || true)
-            [[ "$png_hdr" == "89504e47" ]] && png_ok=1
-        fi
-    fi
-
-    # 3. Upload lossless PNG to permanent hosts with failover (Freeimage.host -> BeeIMG -> pomf2.lain.la)
-    local img_url=""
-    if [[ $png_ok -eq 1 ]]; then
-        local resp cand=""
-        resp=$(_img_curl -fsS --max-time 20 -F "source=@${png_path};type=image/png" "$fi_api")
-        if [[ -n "$resp" ]]; then
-            cand=$(jq -r 'if .status_code == 200 then (.image.url // empty) else empty end' <<<"$resp" 2>/dev/null || true)
-            [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
-        fi
-
-        if [[ -z "$img_url" ]]; then
-            resp=$(_img_curl -fsS --max-time 20 -F "file=@${png_path};type=image/png" "$bee_api")
-            if [[ -n "$resp" ]]; then
-                cand=$(jq -r '.files.url // empty' <<<"$resp" 2>/dev/null || true)
-                [[ "$cand" == //* ]] && cand="https:${cand}"
-                [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
-            fi
-        fi
-
-        if [[ -z "$img_url" ]]; then
-            resp=$(_img_curl -fsS --max-time 20 -F "files[]=@${png_path};type=image/png" "$pomf_api")
-            if [[ -n "$resp" ]]; then
-                cand=$(jq -r 'if .success == true then (.files[0].url // empty) else empty end' <<<"$resp" 2>/dev/null || true)
-                [[ "$cand" =~ ^https://[^[:space:]]+$ ]] && img_url="$cand"
-            fi
-        fi
-    fi
-
-    # 4. Delete transient SVG once PNG is hosted; otherwise fall back to transient SVG link
-    if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
-        if [[ -n "$pv_id" && -n "$pv_del" ]]; then
-            curl -q -A "$UA_CHROME" -fsS --max-time 8 -X DELETE -H "Authorization: Bearer ${pv_del}" \
-                "${pv_api}/${pv_id}" >/dev/null 2>&1 || true
-        fi
-    elif [[ "$pv_url" =~ ^https://[^[:space:]]+$ ]]; then
-        img_url="$pv_url"
-    fi
-
-    rm -f "$svg_path" "$png_path"
-    if [[ "$img_url" =~ ^https://[^[:space:]]+$ ]]; then
-        printf '%s' "$img_url"
+        printf 'unknown\n'
     fi
 }
 
-# ==============================================================================
-# Full Single-Stack IP Inspection & Report Generation
-# ==============================================================================
 inspect_ip() {
-    local ip="$1" stack="$2"
+    local ip="$1" stack="$2" quiet_buf="${3:-0}"
     local dir="$WORK_ROOT/run_v${stack}"
     mkdir -p "$dir"
 
@@ -6813,8 +8805,8 @@ inspect_ip() {
         ip_disp="$ip_masked"
     fi
 
-    # ---------------- Stage 1: Databases ----------------
-    start_spinner "$ip_disp" "${L[prog_db]}" 15
+    # ---------------- Stage 1 + 2 (Concurrent): Databases, RIR & Global Media/AI ----------------
+    ((quiet_buf == 0)) && start_spinner "$ip_disp" "${L[prog_db]}" 25
     probe_db_ippure "$stack" "$ip" "$dir/ippure" &
     probe_db_ipforai "$stack" "$ip" "$dir/ipforai" &
     probe_db_iplark_ptr "$ip" "$dir/iplark" &
@@ -6823,12 +8815,10 @@ inspect_ip() {
     probe_db_ipinfo "$stack" "$ip" "$dir/ipinfo" &
     probe_db_ipwhois "$stack" "$ip" "$dir/ipwhois" &
     probe_db_ipquery "$ip" "$dir/ipquery" &
+    probe_db_proxycheck "$stack" "$ip" "$dir/proxycheck" &
     probe_db_ipapi_com "$ip" "$dir/ipapicom" &
     probe_authoritative_rir "$ip" "$dir/pfxhist" &
-    wait
 
-    # ---------------- Stage 2: Global Media & AI ----------------
-    start_spinner "$ip_disp" "${L[prog_media]}" 45
     probe_media_tiktok "$stack" "$dir/m_tiktok" &
     probe_media_disney "$stack" "$dir/m_disney" &
     probe_media_netflix "$stack" "$dir/m_netflix" &
@@ -6848,7 +8838,7 @@ inspect_ip() {
     probe_web_wikipedia_block "$stack" "$ip" "$dir/w_wiki" &
     wait
 
-    # Determine consensus Country Code for Smart Regional Unlock
+    # Determine consensus Country Code for Smart Regional Unlock & PTR for SMTP/FCrDNS
     local fb_cc="" cc_primary=""
     fb_cc=$(kv_get "$dir/ipforai" "cc")
     [[ -z "$fb_cc" ]] && fb_cc=$(kv_get "$dir/ippure" "cc")
@@ -6863,9 +8853,28 @@ inspect_ip() {
     local suite
     suite=$(resolve_region_suite "$cc_primary")
 
-    # ---------------- Stage 3: Smart Regional Unlock ----------------
+    local ptr ptr_db_ok=0
+    if [[ "$(kv_get "$dir/ipforai" "ptr_checked")" == "1" || \
+          "$(kv_get "$dir/iplark" "ptr_checked")" == "1" || \
+          "$(kv_get "$dir/ipregistry" "ptr_checked")" == "1" || \
+          "$(kv_get "$dir/ipapicom" "ptr_checked")" == "1" ]]; then
+        ptr_db_ok=1
+    fi
+    ptr=$(kv_get "$dir/ipforai" "ptr")
+    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/iplark" "ptr")
+    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/ipregistry" "ptr")
+    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/ipapicom" "ptr")
+
+    # ---------------- Stage 3 + 4 (Concurrent): Smart Regional Unlock + Mail & DNSBL ----------------
+    local mail_pid=""
+    if [[ $SKIP_MAIL -eq 0 ]]; then
+        ((quiet_buf == 0)) && start_spinner "$ip_disp" "${L[prog_mail]}" 78
+        probe_mail_and_dnsbl "$stack" "$ip" "$ptr" "$dir" "$ptr_db_ok" &
+        mail_pid=$!
+    fi
+
     if [[ "$suite" != "NONE" ]]; then
-        start_spinner "$ip_disp" "${L[prog_reg]} ($cc_primary)" 72
+        ((quiet_buf == 0 && SKIP_MAIL == 1)) && start_spinner "$ip_disp" "${L[prog_reg]} ($cc_primary)" 72
         run_regional_suite "$stack" "$suite" "$dir"
     else
         REG_KEYS=()
@@ -6873,22 +8882,11 @@ inspect_ip() {
         REG_SUITE_TITLE=""
     fi
 
-    # Pre-resolve PTR before Stage 4 so SMTP EHLO and FCrDNS check can use it
-    local ptr
-    ptr=$(kv_get "$dir/ipforai" "ptr")
-    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/iplark" "ptr")
-    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/ipregistry" "ptr")
-    [[ -z "$ptr" ]] && ptr=$(kv_get "$dir/ipapicom" "ptr")
-
-    # ---------------- Stage 4: Mail & DNSBL ----------------
-    if [[ $SKIP_MAIL -eq 0 ]]; then
-        start_spinner "$ip_disp" "${L[prog_mail]}" 90
-        probe_mail_and_dnsbl "$stack" "$ip" "$ptr" "$dir"
-    fi
-    stop_spinner
+    [[ -n "$mail_pid" ]] && { wait "$mail_pid" 2>/dev/null || true; }
+    ((quiet_buf == 0)) && stop_spinner
 
     # ---------------- Aggregate Basic Info ----------------
-    local asn org lat lon post tz cc reg_cc city_str country_name reg_name dms map_url
+    local asn="" org="" lat="" lon="" post="" tz="" cc="" reg_cc="" city_str="" country_name="" reg_name="" dms="" map_url=""
     local geo_c1 geo_c2 geo_r1 geo_r2 geo_co
     geo_c1=$(kv_get "$dir/ipforai" "city_en")
     geo_c2=$(kv_get "$dir/ippure" "city")
@@ -6926,8 +8924,12 @@ inspect_ip() {
     asn=$(kv_get "$dir/pfxhist" "auth_asn")
     [[ -z "$asn" ]] && asn=$(kv_get "$dir/ipforai" "asn")
     [[ -z "$asn" ]] && asn=$(kv_get "$dir/ippure" "asn")
+    asn="${asn#[Aa][Ss]}"
+    [[ "$asn" =~ ^[0-9]+$ ]] || asn=""
+    local asn_unassigned=0
+    [[ "$(kv_get "$dir/pfxhist" "asn_unassigned")" == "1" ]] && asn_unassigned=1
     org=""
-    local rdap_as_org ripe_as_org org_cand
+    local rdap_as_org ripe_as_org org_cand org_clean
     rdap_as_org=$(kv_get "$dir/pfxhist" "rdap_as_org")
     ripe_as_org=$(kv_get "$dir/pfxhist" "ripe_as_org")
     for org_cand in \
@@ -6936,25 +8938,30 @@ inspect_ip() {
         "$(kv_get "$dir/ipforai" "as_org")" \
         "$(kv_get "$dir/ippure" "org")" \
         "$(kv_get "$dir/ipforai" "org")"; do
-        if ! is_bad_org_name "$org_cand"; then
-            org="$org_cand"
+        org_clean="$org_cand"
+        if [[ $FULL_IP -eq 0 && -n "$org_clean" ]]; then
+            org_clean=$(printf '%s' "$org_clean" | sed -E 's/[[:space:]]*\([A-Za-z0-9]+(-[A-Za-z0-9]+)+\)[[:space:]]*$//')
+            org_clean=$(mask_inline_ips "$org_clean")
+        fi
+        if ! is_bad_org_name "$org_clean"; then
+            org="$org_clean"
             break
         fi
     done
 
     cc="$cc_primary"
-    local rir_cc rdap_cc w_cc sub_reg_cc reg_disp=""
+    local rir_cc rdap_cc w_cc sub_reg_cc fb_reg_cc reg_disp=""
     rir_cc=$(kv_get "$dir/pfxhist" "rir_cc")
     rdap_cc=$(kv_get "$dir/pfxhist" "rdap_cc")
     w_cc=$(kv_get "$dir/pfxhist" "w_cc")
+    fb_reg_cc=$(kv_get "$dir/ipforai" "reg_cc")
+    [[ "$rir_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && rir_cc=""
+    [[ "$rdap_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && rdap_cc=""
+    [[ "$w_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && w_cc=""
+    [[ "$fb_reg_cc" =~ ^(EU|ZZ|XX|AP)$ ]] && fb_reg_cc=""
     sub_reg_cc="${rdap_cc:-$w_cc}"
-    [[ "$sub_reg_cc" == "EU" || "$sub_reg_cc" == "ZZ" ]] && sub_reg_cc=""
-    if [[ "$rir_cc" == "EU" || "$rir_cc" == "ZZ" ]]; then
-        rir_cc="$sub_reg_cc"
-    fi
-    reg_cc="${rir_cc:-$sub_reg_cc}"
-    [[ -z "$reg_cc" ]] && reg_cc=$(kv_get "$dir/ipforai" "reg_cc")
-    [[ -z "$reg_cc" ]] && reg_cc="$cc"
+    reg_cc="${rir_cc:-${sub_reg_cc:-$fb_reg_cc}}"
+    local eff_reg_cc="${sub_reg_cc:-${rir_cc:-$fb_reg_cc}}"
 
     local region_disp="" city_disp="" geo_tuple=""
     geo_tuple=$(
@@ -6994,16 +9001,16 @@ inspect_ip() {
         [[ "${ai_cc_chk^^}" == "${cc^^}" ]] && country_name=$(kv_get "$dir/ipforai" "country_en")
         [[ -z "$country_name" && -n "$cc" ]] && country_name=$(iso2_to_display_name "$cc")
     fi
-    [[ -n "$reg_cc" ]] && reg_name=$(iso2_to_display_name "$reg_cc")
-    if [[ -n "$reg_cc" ]]; then
-        reg_disp="[${reg_cc}]${reg_name}"
+    [[ -n "$eff_reg_cc" ]] && reg_name=$(iso2_to_display_name "$eff_reg_cc")
+    if [[ -n "$eff_reg_cc" ]]; then
+        reg_disp="[${eff_reg_cc}]${reg_name}"
         if [[ -n "$rir_cc" && -n "$sub_reg_cc" && "$rir_cc" != "$sub_reg_cc" ]]; then
-            local sub_reg_name
-            sub_reg_name=$(iso2_to_display_name "$sub_reg_cc")
+            local parent_reg_name
+            parent_reg_name=$(iso2_to_display_name "$rir_cc")
             if [[ "$LANG_CODE" == "cn" ]]; then
-                reg_disp="[${rir_cc}]${reg_name} (子网:[${sub_reg_cc}]${sub_reg_name})"
+                reg_disp="[${sub_reg_cc}]${reg_name} (父网:[${rir_cc}]${parent_reg_name})"
             else
-                reg_disp="[${rir_cc}]${reg_name} (Sub:[${sub_reg_cc}]${sub_reg_name})"
+                reg_disp="[${sub_reg_cc}]${reg_name} (Parent:[${rir_cc}]${parent_reg_name})"
             fi
         fi
     fi
@@ -7031,7 +9038,7 @@ inspect_ip() {
     if [[ -z "$gem_loc" && -f "$dir/m_youtube" ]]; then
         local yt_st="" yt_cc=""
         IFS='|' read -r yt_st yt_cc _ _ <"$dir/m_youtube"
-        if [[ "$yt_st" == "cn" || -n "$yt_cc" ]]; then
+        if [[ "$yt_st" =~ ^(yes|noprem|cn|captcha)$ ]] && [[ "$yt_st" == "cn" || -n "$yt_cc" ]]; then
             gem_cc="${yt_cc:-CN}"
             gem_loc="$(LANG_CODE="en" iso2_to_display_name "$gem_cc") (YouTube)"
         fi
@@ -7049,9 +9056,9 @@ inspect_ip() {
         fi
     fi
 
-    # Native vs Broadcast (Strictly authoritative 5-RIR delegation/RDAP/WHOIS + active BGP Anycast table;
-    # zero reliance on third-party broadcast flags such as IPPure or IPForAI)
-    local auth_status_chk bgp_anycast actual_geo_cc is_native=1
+    # Native vs Broadcast vs Unverified (Strictly authoritative 5-RIR delegation/RDAP/WHOIS + active BGP Anycast table;
+    # never fabricates Native IP when RIR/WHOIS registration country or GeoIP consensus is unavailable)
+    local auth_status_chk bgp_anycast actual_geo_cc is_native=-1
     auth_status_chk="$(kv_get "$dir/pfxhist" "rdap_type") $(kv_get "$dir/pfxhist" "w_status") $(kv_get "$dir/pfxhist" "rdap_name") $(kv_get "$dir/pfxhist" "w_netname")"
     bgp_anycast=$(kv_get "$dir/pfxhist" "bgp_anycast")
     actual_geo_cc=$(resolve_consensus_geo_cc "$cc" \
@@ -7061,7 +9068,7 @@ inspect_ip() {
         "$(kv_get "$dir/ipwhois" "cc")" \
         "$(kv_get "$dir/ipapicom" "cc")" \
         "$(kv_get "$dir/ipquery" "cc")")
-    is_native=$(resolve_is_native_ip "$actual_geo_cc" "$rir_cc" "$sub_reg_cc" "$auth_status_chk" "${bgp_anycast:-0}")
+    is_native=$(resolve_is_native_ip "$actual_geo_cc" "$rir_cc" "$sub_reg_cc" "$auth_status_chk" "${bgp_anycast:-0}" "$fb_reg_cc")
 
     local dual_isp ippure_res net_type
     dual_isp=$(kv_get "$dir/ipforai" "dual_isp")
@@ -7069,15 +9076,28 @@ inspect_ip() {
     net_type=$(kv_get "$dir/ipforai" "net_type")
 
     # Pre-extract multi-DB usage/company types & server risk flags for cross-validated ownership voting
-    local u_ippure u_ipforai u_ipreg raw_px_usage u_px u_ipinfo u_ipapi
+    local ai_px_avail ai_px_num ai_px_type ai_threat ai_ab_hit ai_acc_raw
+    local ai_proxy="" ai_tor="" ai_vpn="" ai_srv="" ai_abuse="" ai_bot=""
+    ai_px_avail=$(kv_get "$dir/ipforai" "px_avail")
+    ai_px_num=$(kv_get "$dir/ipforai" "px_is_proxy")
+    ai_px_type=$(kv_get "$dir/ipforai" "px_type")
+    ai_threat=$(kv_get "$dir/ipforai" "px_threat")
+    ai_ab_hit=$(kv_get "$dir/ipforai" "ab_hit")
+    ai_acc_raw=$(kv_get "$dir/ipforai" "access_type")
+
+    local u_ippure u_ipforai u_ipreg raw_px_usage u_ipinfo u_ipapi
     u_ippure=$(kv_get "$dir/ippure" "utype")
-    u_ipforai=$(kv_get "$dir/ipforai" "access_type")
+    u_ipforai="$ai_acc_raw"
     [[ -z "$u_ipforai" || "$u_ipforai" == "unknown" ]] && u_ipforai=$(kv_get "$dir/ipforai" "net_type")
     [[ "$net_type" == *"_proxy"* ]] && u_ipforai="$net_type"
     u_ipreg=$(kv_get "$dir/ipregistry" "utype")
     raw_px_usage=$(kv_get "$dir/ipforai" "px_usage")
-    u_px="$raw_px_usage"
-    [[ -z "$u_px" ]] && u_px=$(kv_get "$dir/ipforai" "as_cat")
+    if [[ "$ai_px_avail" == "false" ]]; then
+        raw_px_usage=""
+        ai_px_num=""
+        ai_px_type=""
+        ai_threat=""
+    fi
     u_ipinfo=$(kv_get "$dir/ipinfo" "utype")
     u_ipapi=$(kv_get "$dir/ipapicom" "utype")
 
@@ -7087,22 +9107,60 @@ inspect_ip() {
     c_ipinfo=$(kv_get "$dir/ipinfo" "ctype")
     c_ipq=$(kv_get "$dir/ipquery" "ctype")
 
-    local ai_px_num ai_px_type ai_threat ai_proxy="false" ai_tor="false" ai_vpn="false" ai_srv="false" ai_abuse="false" ai_bot="false"
-    ai_px_num=$(kv_get "$dir/ipforai" "px_is_proxy")
-    ai_px_type=$(kv_get "$dir/ipforai" "px_type")
-    ai_threat=$(kv_get "$dir/ipforai" "px_threat")
-    if [[ -z "$(kv_get "$dir/ipforai" "cc")" ]]; then
-        ai_proxy=""; ai_tor=""; ai_vpn=""; ai_srv=""; ai_abuse=""; ai_bot=""
-    else
-        [[ "$ai_px_num" != "0" && -n "$ai_px_num" ]] && ai_proxy="true"
-        [[ "$ai_px_type" == "TOR" || "$net_type" == "tor_exit" ]] && ai_tor="true"
-        [[ "$ai_px_type" == "VPN" || "$net_type" == "vpn_proxy" ]] && ai_vpn="true"
-        [[ "$ai_px_type" == "DCH" || "$u_ipforai" == "datacenter"* || "$u_ipforai" == "public_cloud" ]] && ai_srv="true"
-        [[ -n "$ai_threat" && "$ai_threat" != "-" ]] && ai_abuse="true"
-        [[ "$ai_px_type" == "SES" || "$net_type" == *"crawler"* ]] && ai_bot="true"
+    local eff_px_usage="$raw_px_usage"
+
+    local has_px_bool=0 has_px_type=0 has_px_usage=0 has_net_ev=0 has_acc_ev=0 has_acc_nonpx=0
+    [[ "${ai_px_num,,}" =~ ^(0|1|true|false)$ ]] && has_px_bool=1
+    if [[ -n "$ai_px_type" ]] && ! [[ "${ai_px_type,,}" =~ ^(unknown|null|-|none|n/a|na)$ ]]; then
+        has_px_type=1
+    fi
+    if [[ -n "$eff_px_usage" ]] && ! [[ "${eff_px_usage,,}" =~ ^(unknown|null|-|none|n/a|na)$ ]]; then
+        has_px_usage=1
+    fi
+    if [[ "$ai_px_type" == "-" ]] && ((has_px_bool == 1 && has_px_usage == 1)); then
+        has_px_type=1
+    fi
+    [[ -n "$net_type" && "${net_type,,}" != "unknown" ]] && has_net_ev=1
+    [[ -n "$ai_acc_raw" && "${ai_acc_raw,,}" != "unknown" ]] && has_acc_ev=1
+    [[ $has_acc_ev -eq 1 && "$ai_acc_raw" != *"proxy"* ]] && has_acc_nonpx=1
+
+    if [[ "${ai_px_num,,}" == "true" || "$ai_px_num" == "1" || "$net_type" == *"_proxy"* || "$ai_acc_raw" == "proxy_network" ]]; then
+        ai_proxy="true"
+    elif ((has_px_bool == 1 || has_net_ev == 1 || has_acc_ev == 1)); then
+        ai_proxy="false"
     fi
 
-    local res_use_votes=0 host_use_votes=0 com_isp_votes=0 com_host_votes=0 srv_yes_votes=0 srv_no_votes=0 u_tok c_tok s_tok
+    if [[ "$ai_px_type" == "TOR" || "$net_type" == "tor_exit" ]]; then
+        ai_tor="true"
+    elif ((has_px_type == 1 || has_net_ev == 1)); then
+        ai_tor="false"
+    fi
+
+    if [[ "$ai_px_type" == "VPN" || "$net_type" == "vpn_proxy" ]]; then
+        ai_vpn="true"
+    elif ((has_px_type == 1 || has_net_ev == 1)); then
+        ai_vpn="false"
+    fi
+
+    if [[ "$ai_px_type" == "DCH" || "${eff_px_usage^^}" == "DCH" || "$u_ipforai" == "datacenter"* || "$u_ipforai" == "public_cloud" || "$net_type" == "datacenter"* || "$net_type" == "public_cloud" ]]; then
+        ai_srv="true"
+    elif ((has_px_type == 1 || has_px_usage == 1 || has_net_ev == 1 || has_acc_nonpx == 1)); then
+        ai_srv="false"
+    fi
+
+    if [[ "$ai_ab_hit" == "true" ]] || { [[ "$ai_px_avail" != "false" && -n "$ai_threat" ]] && ! [[ "${ai_threat,,}" =~ ^(-|none|null|false|0|clean|low|unknown|n/a|na|unspecified|undetermined)$ ]]; }; then
+        ai_abuse="true"
+    elif [[ "$ai_ab_hit" == "false" ]] || { [[ "$ai_px_avail" != "false" && "${ai_threat,,}" =~ ^(-|none|clean|false|0)$ ]] && ((has_px_bool == 1 || has_px_usage == 1)); }; then
+        ai_abuse="false"
+    fi
+
+    if [[ "$ai_px_type" == "SES" || "${eff_px_usage^^}" == "SES" || "$net_type" == *"crawler"* || "$net_type" == *"bot"* ]]; then
+        ai_bot="true"
+    elif ((has_px_type == 1 || has_net_ev == 1)); then
+        ai_bot="false"
+    fi
+
+    local res_use_votes=0 host_use_votes=0 ent_use_votes=0 com_isp_votes=0 com_host_votes=0 com_ent_votes=0 srv_yes_votes=0 srv_no_votes=0 u_tok c_tok s_tok
     _is_isp_type() {
         case "${1,,}" in
             isp|residential|lineisp|consumer*|fixed_broadband|isp_network|mobile|wireless|mob|cellular|mobile_carrier) return 0 ;;
@@ -7115,23 +9173,34 @@ inspect_ip() {
             *) return 1 ;;
         esac
     }
+    _is_ent_type() {
+        case "${1,,}" in
+            business|com|commercial|corporate|business_broadband|enterprise|education|edu|educational|government|gov|banking|organization|org|nonprofit) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
     for u_tok in "$u_ippure" "$u_ipforai" "$u_ipreg" "$raw_px_usage" "$u_ipinfo" "$u_ipapi"; do
         if _is_isp_type "$u_tok"; then
-            ((res_use_votes++))
+            ((++res_use_votes))
         elif _is_host_type "$u_tok"; then
-            ((host_use_votes++))
+            ((++host_use_votes))
+        elif _is_ent_type "$u_tok"; then
+            ((++ent_use_votes))
         fi
     done
-    for c_tok in "$u_ippure" "$c_ipforai" "$c_ipreg" "$c_ipforai" "$c_ipinfo" "$c_ipq"; do
+    for c_tok in "$c_ipforai" "$c_ipreg" "$c_ipinfo" "$c_ipq"; do
         if _is_isp_type "$c_tok"; then
-            ((com_isp_votes++))
+            ((++com_isp_votes))
         elif _is_host_type "$c_tok"; then
-            ((com_host_votes++))
+            ((++com_host_votes))
+        elif _is_ent_type "$c_tok"; then
+            ((++com_ent_votes))
         fi
     done
-    local dual_pair_hits=0
-    _is_isp_type "$u_ipinfo" && _is_isp_type "$c_ipinfo" && ((dual_pair_hits++))
-    _is_isp_type "$u_ipreg" && _is_isp_type "$c_ipreg" && ((dual_pair_hits++))
+    local dual_pair_hits=0 c_ipforai_is_isp=0
+    _is_isp_type "$u_ipinfo" && _is_isp_type "$c_ipinfo" && ((++dual_pair_hits))
+    _is_isp_type "$u_ipreg" && _is_isp_type "$c_ipreg" && ((++dual_pair_hits))
+    _is_isp_type "$c_ipforai" && c_ipforai_is_isp=1
 
     for s_tok in \
         "$ai_srv" \
@@ -7142,9 +9211,9 @@ inspect_ip() {
         "$(kv_get "$dir/ipquery" "srv")" \
         "$(kv_get "$dir/ipapicom" "srv")"; do
         if [[ "$s_tok" == "true" ]]; then
-            ((srv_yes_votes++))
+            ((++srv_yes_votes))
         elif [[ "$s_tok" == "false" ]]; then
-            ((srv_no_votes++))
+            ((++srv_no_votes))
         fi
     done
 
@@ -7201,31 +9270,24 @@ inspect_ip() {
         lease_pfx="$auth_lease_pfx"
     else
         lease_matched=$(kv_get "$dir/ipforai" "lease_matched")
-        lease_name=$(kv_get "$dir/ipforai" "lease_name")
-        lease_mnt=$(kv_get "$dir/ipforai" "lease_mnt")
-        lease_pfx=$(kv_get "$dir/ipforai" "lease_pfx")
+        if [[ "$lease_matched" == "true" ]]; then
+            lease_name=$(kv_get "$dir/ipforai" "lease_name")
+            lease_mnt=$(kv_get "$dir/ipforai" "lease_mnt")
+            lease_pfx=$(kv_get "$dir/ipforai" "lease_pfx")
+        else
+            lease_matched="false"
+            lease_name=""
+            lease_mnt=""
+            lease_pfx=""
+        fi
     fi
 
-    local has_res_signal=0 is_majority_host=0 ownership_attr="hosting"
-    if ((res_use_votes > 0)) || [[ "$ippure_res" == "true" || "$net_type" == "consumer_isp_likely" ]]; then
-        has_res_signal=1
-    fi
-    if ((host_use_votes > res_use_votes)) || \
-       ((host_use_votes == res_use_votes && host_use_votes > 0 && com_host_votes > com_isp_votes)) || \
-       ((srv_yes_votes > 0 && srv_yes_votes >= srv_no_votes && host_use_votes >= 1)) || \
-       [[ "$lease_matched" == "true" && ( $host_use_votes -ge 1 || $com_host_votes -ge 1 || $srv_yes_votes -ge 1 ) ]]; then
-        is_majority_host=1
-    fi
-    if [[ "$lease_matched" != "true" && $is_majority_host -eq 0 ]] && ((com_isp_votes > com_host_votes)) && \
-       { [[ "$dual_isp" == "dual_isp" ]] || { [[ -z "$dual_isp" ]] && ((dual_pair_hits >= 2 || (dual_pair_hits >= 1 && res_use_votes > host_use_votes))); }; }; then
-        ownership_attr="dual_isp"
-    elif [[ $has_res_signal -eq 1 && $is_majority_host -eq 0 ]] && ((res_use_votes > host_use_votes || srv_no_votes > srv_yes_votes)); then
-        ownership_attr="isp"
-    elif [[ "$dual_isp" == "single_isp_hosting" ]] || { [[ "$lease_matched" == "true" ]] && _is_isp_type "$c_ipforai"; }; then
-        ownership_attr="single_isp_hosting"
-    else
-        ownership_attr="hosting"
-    fi
+    local ownership_attr
+    ownership_attr=$(classify_ip_ownership \
+        "$res_use_votes" "$host_use_votes" "$ent_use_votes" \
+        "$com_isp_votes" "$com_host_votes" "$com_ent_votes" \
+        "$srv_yes_votes" "$srv_no_votes" "$dual_pair_hits" \
+        "$dual_isp" "$ippure_res" "$net_type" "$lease_matched" "$c_ipforai_is_isp")
 
     local shared_mnt_org=""
     if [[ -n "$rdap_as_org" && -n "$rdap_ip_mnts" && -n "$rdap_as_mnts" ]]; then
@@ -7243,16 +9305,18 @@ inspect_ip() {
     local l2_pfx_raw="${rdap_pfx:-${w_pfx:-${auth_lease_pfx:-${bgp_pfx:-${sub_pfx:-$lease_pfx}}}}}"
     local l2_pfx
     l2_pfx=$(mask_prefix "$l2_pfx_raw")
-    local l2_org="" l2_cand
+    local l2_org="" l2_cand l2_clean
     for l2_cand in "$rdap_org_strict" "$w_org_strict" "$w_descr" "$shared_mnt_org" "$rdap_org_admin" "$irr_descr" "$sub_org"; do
-        if ! is_bad_org_name "$l2_cand"; then
-            l2_org="$l2_cand"
+        l2_clean="$l2_cand"
+        if [[ $FULL_IP -eq 0 && -n "$l2_clean" ]]; then
+            l2_clean=$(printf '%s' "$l2_clean" | sed -E 's/[[:space:]]*\([A-Za-z0-9]+(-[A-Za-z0-9]+)+\)[[:space:]]*$//')
+            l2_clean=$(mask_inline_ips "$l2_clean")
+        fi
+        if ! is_bad_org_name "$l2_clean"; then
+            l2_org="$l2_clean"
             break
         fi
     done
-    if [[ $FULL_IP -eq 0 && -n "$l2_org" ]]; then
-        l2_org=$(printf '%s' "$l2_org" | sed -E 's/([0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}/\1.*.*/g')
-    fi
     [[ -z "$org" && "$lease_matched" != "true" && -n "$l2_org" ]] && org="$l2_org"
 
     local l2_meta="" eff_rir="${rdap_rir:-$rir}" auth_st="${rdap_type:-$w_status}" st_lbl=""
@@ -7391,7 +9455,7 @@ inspect_ip() {
                 [[ -n "$last_mpfx" ]] && hist_lines+=("  -> ${hop_txt}") || hist_lines+=("-> ${hop_txt}")
             fi
             plain_bgp_parts+=("${mpfx:+[$mpfx] }${hop_txt}")
-            ((hop_idx++))
+            ((++hop_idx))
         done
     fi
 
@@ -7403,6 +9467,12 @@ inspect_ip() {
         hist_plain+="$joined_hops"
     fi
 
+    local s_ippure_n s_scam_n s_pxc_n s_airisk_n
+    s_ippure_n=$(norm_risk_score "$(kv_get "$dir/ippure" "score")")
+    s_scam_n=$(norm_risk_score "$(kv_get "$dir/scamalytics" "score")")
+    s_pxc_n=$(norm_risk_score "$(kv_get "$dir/proxycheck" "score")")
+    s_airisk_n=$(invert_env_to_risk_score "$(kv_get "$dir/ipforai" "env_score")")
+
     # ---------------- Build ANSI Report ----------------
     local report
     report=$(
@@ -7413,7 +9483,7 @@ inspect_ip() {
             head_lbl="${L[head_title_short]}"
         fi
         center_line_72 "${Font_B}${head_lbl}${Font_Cyan}${ip_disp} (IPv${stack})${Font_Suffix}"
-        center_line_72 "${L[head_time]}  ${L[head_ver]}"
+        center_line_72 "${L[head_time]}  $(mod_ver_tag "$IP_MOD_VERSION")"
         if [[ -n "$PROJECT_URL" ]]; then
             center_line_72 "${L[head_repo_lbl]}${Font_Cyan}${PROJECT_URL}${Font_Suffix}"
         fi
@@ -7424,8 +9494,10 @@ inspect_ip() {
         if [[ -n "$asn" ]]; then
             printf "${Font_Cyan}%s${Font_Green}AS%s${Font_Suffix}\n" "${L[s1_asn]}" "$asn"
             [[ -n "$org" ]] && print_s1_wrapped "${L[s1_org]}" "$org" "$Font_Green"
-        else
+        elif ((asn_unassigned == 1)); then
             printf "${Font_Cyan}%s${Font_Yellow}%s${Font_Suffix}\n" "${L[s1_asn]}" "${L[s1_noasn]}"
+        else
+            printf "${Font_Cyan}%s${Font_Yellow}%s${Font_Suffix}\n" "${L[s1_asn]}" "${L[s1_unkasn]}"
         fi
         if [[ -n "$l2_base" || -n "$lease_tag_txt" ]]; then
             local l2_org_full="${l2_org}${l2_meta:+ ($l2_meta)}"
@@ -7463,7 +9535,7 @@ inspect_ip() {
                 h_lbl=""
                 ((h_idx == 0)) && h_lbl="${L[s1_hist]}"
                 if [[ "$hl_raw" == __SUB__:* ]]; then
-                    print_s1_wrapped "$h_lbl" "${hl_raw#__SUB__:}" "$Font_Cyan"
+                    print_s1_wrapped "$h_lbl" "${hl_raw#__SUB__:}" "$Font_Green"
                 else
                     print_s1_wrapped "$h_lbl" "$hl_raw" "$Font_Green" "" 1
                 fi
@@ -7476,7 +9548,7 @@ inspect_ip() {
                 print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}"
             elif [[ -n "$gem_cc" && -n "$cc" && "$gem_cc" != "$cc" ]]; then
                 case "$gem_cc" in
-                    CN|HK|MO|RU|BY|IR|KP|SY|CU)
+                    CN|MO|RU|BY|IR|KP|SY|CU)
                         print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "${Font_Red}${Font_B}" ;;
                     *)
                         print_s1_wrapped "${L[s1_ggeo]}" "[${gem_cc}] ${gem_loc}" "$Font_Yellow" ;;
@@ -7508,13 +9580,17 @@ inspect_ip() {
         printf "${Font_Cyan}%s${Font_Suffix}" "${L[s1_attr]}"
         if [[ $is_native -eq 1 ]]; then
             printf "${Back_Green}${Font_White}${Font_B}%s${Font_Suffix} " "${L[s1_native]}"
-        else
+        elif [[ $is_native -eq 0 ]]; then
             printf "${Back_Red}${Font_White}${Font_B}%s${Font_Suffix} " "${L[s1_bcast]}"
+        else
+            printf "${Back_Yellow}${Font_White}${Font_B}%s${Font_Suffix} " "${L[s1_unver]}"
         fi
         case "$ownership_attr" in
             dual_isp)           printf "${Back_Green}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_dual_isp]}" ;;
             isp)                printf "${Back_Green}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_isp]}" ;;
             single_isp_hosting) printf "${Back_Yellow}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_single_host]}" ;;
+            enterprise)         printf "${Back_Yellow}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_ent]}" ;;
+            unknown)            printf "${Back_Yellow}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_own_unk]}" ;;
             *)                  printf "${Back_Red}${Font_White}${Font_B}%s${Font_Suffix}" "${L[s1_hosting]}" ;;
         esac
         printf "\n"
@@ -7526,7 +9602,7 @@ inspect_ip() {
             "$(center_ascii "IPPure" 10)" \
             "$(center_ascii "IPForAI" 10)" \
             "$(center_ascii "ipregistry" 10)" \
-            "$(center_ascii "IP2Proxy" 10)" \
+            "$(center_ascii "IPQuery" 10)" \
             "$(center_ascii "IPinfo" 10)" \
             "$(center_ascii "ip-api" 10)"
         printf "${Font_Cyan}%s${Font_Suffix}%b%b%b%b%b%b\n" \
@@ -7534,63 +9610,61 @@ inspect_ip() {
             "$(type_badge "$u_ippure")" \
             "$(type_badge "$u_ipforai")" \
             "$(type_badge "$u_ipreg")" \
-            "$(type_badge "$u_px")" \
+            "$(type_badge "$c_ipq")" \
             "$(type_badge "$u_ipinfo")" \
             "$(type_badge "$u_ipapi")"
         printf "${Font_Cyan}%s${Font_Suffix}%b%b%b%b%b%b\n" \
             "${L[s2_com]}" \
-            "$(type_badge "$u_ippure")" \
+            "$(type_badge "")" \
             "$(type_badge "$c_ipforai")" \
             "$(type_badge "$c_ipreg")" \
-            "$(type_badge "$c_ipforai")" \
+            "$(type_badge "")" \
             "$(type_badge "$c_ipinfo")" \
-            "$(type_badge "$c_ipq")"
+            "$(type_badge "")"
 
         # Section 3: Risk Score
         print_section_header "${L[s3_title]}"
         printf "%b\n" "${L[s3_range]}"
 
-        local s_ippure s_scam s_env s_ipq
-        s_ippure=$(kv_get "$dir/ippure" "score")
-        if [[ "$s_ippure" =~ ^[0-9]+$ ]]; then
+        local s_int
+        if [[ -n "$s_ippure_n" ]]; then
+            s_int=$((10#${s_ippure_n%%.*}))
             local r_lbl="${L[r_low]}"
-            ((s_ippure < 10)) && r_lbl="${L[r_vlow]}"
-            ((s_ippure >= 25 && s_ippure < 55)) && r_lbl="${L[r_med]}"
-            ((s_ippure >= 55 && s_ippure < 80)) && r_lbl="${L[r_high]}"
-            ((s_ippure >= 80)) && r_lbl="${L[r_vhigh]}"
-            render_score_bar "IPPure" "$s_ippure" "$s_ippure" 25 55 100 8 "$r_lbl"
+            ((s_int < 10)) && r_lbl="${L[r_vlow]}"
+            ((s_int >= 25 && s_int < 55)) && r_lbl="${L[r_med]}"
+            ((s_int >= 55 && s_int < 80)) && r_lbl="${L[r_high]}"
+            ((s_int >= 80)) && r_lbl="${L[r_vhigh]}"
+            render_score_bar "IPPure" "$s_ippure_n" "$s_ippure_n" 25 55 100 8 "$r_lbl"
         fi
 
-        s_scam=$(kv_get "$dir/scamalytics" "score")
-        if [[ "$s_scam" =~ ^[0-9]+$ ]]; then
+        if [[ -n "$s_scam_n" ]]; then
+            s_int=$((10#${s_scam_n%%.*}))
             local r_lbl="${L[r_low]}"
-            ((s_scam < 10)) && r_lbl="${L[r_vlow]}"
-            ((s_scam >= 20 && s_scam < 60)) && r_lbl="${L[r_med]}"
-            ((s_scam >= 60 && s_scam < 90)) && r_lbl="${L[r_high]}"
-            ((s_scam >= 90)) && r_lbl="${L[r_vhigh]}"
-            render_score_bar "Scamalytics" "$s_scam" "$s_scam" 20 60 100 13 "$r_lbl"
+            ((s_int < 10)) && r_lbl="${L[r_vlow]}"
+            ((s_int >= 20 && s_int < 60)) && r_lbl="${L[r_med]}"
+            ((s_int >= 60 && s_int < 90)) && r_lbl="${L[r_high]}"
+            ((s_int >= 90)) && r_lbl="${L[r_vhigh]}"
+            render_score_bar "Scamalytics" "$s_scam_n" "$s_scam_n" 20 60 100 13 "$r_lbl"
         fi
 
-        s_env=$(kv_get "$dir/ipforai" "env_score")
-        if [[ "$s_env" =~ ^[0-9]+$ ]]; then
-            local s_risk=$((100 - s_env))
-            ((s_risk < 0)) && s_risk=0
+        if [[ -n "$s_pxc_n" ]]; then
+            s_int=$((10#${s_pxc_n%%.*}))
             local r_lbl="${L[r_low]}"
-            ((s_risk <= 10)) && r_lbl="${L[r_vlow]}"
-            ((s_risk >= 20 && s_risk <= 50)) && r_lbl="${L[r_med]}"
-            ((s_risk > 50 && s_risk < 80)) && r_lbl="${L[r_high]}"
-            ((s_risk >= 80)) && r_lbl="${L[r_vhigh]}"
-            render_score_bar "IPForAI" "$s_risk" "$s_risk" 20 55 100 9 "$r_lbl"
+            ((s_int < 10)) && r_lbl="${L[r_vlow]}"
+            ((s_int >= 33 && s_int < 66)) && r_lbl="${L[r_med]}"
+            ((s_int >= 66 && s_int < 85)) && r_lbl="${L[r_high]}"
+            ((s_int >= 85)) && r_lbl="${L[r_vhigh]}"
+            render_score_bar "ProxyCheck" "$s_pxc_n" "$s_pxc_n" 33 66 100 12 "$r_lbl"
         fi
 
-        s_ipq=$(kv_get "$dir/ipquery" "score")
-        if [[ "$s_ipq" =~ ^[0-9]+$ ]]; then
+        if [[ -n "$s_airisk_n" ]]; then
+            s_int=$((10#${s_airisk_n%%.*}))
             local r_lbl="${L[r_low]}"
-            ((s_ipq == 0)) && r_lbl="${L[r_vlow]}"
-            ((s_ipq >= 25 && s_ipq < 65)) && r_lbl="${L[r_med]}"
-            ((s_ipq >= 65 && s_ipq < 85)) && r_lbl="${L[r_high]}"
-            ((s_ipq >= 85)) && r_lbl="${L[r_vhigh]}"
-            render_score_bar "IPQuery" "$s_ipq" "$s_ipq" 25 65 100 9 "$r_lbl"
+            ((s_int <= 10)) && r_lbl="${L[r_vlow]}"
+            ((s_int >= 20 && s_int <= 50)) && r_lbl="${L[r_med]}"
+            ((s_int > 50 && s_int < 80)) && r_lbl="${L[r_high]}"
+            ((s_int >= 80)) && r_lbl="${L[r_vhigh]}"
+            render_score_bar "IPForAI" "$s_airisk_n" "$s_airisk_n" 20 55 100 9 "$r_lbl"
         fi
 
         # Section 4: Risk Factors (8-col label + 7 multi-factor DBs = 72 cols)
@@ -7753,8 +9827,11 @@ inspect_ip() {
                 if [[ "$mail_st" != "http_proxy" && "$mail_st" != "skip" ]]; then
                     case "$mail_st" in
                         "ok")         p25_txt="${L[s6_p25_ok]}" ;;
+                        "banner")     p25_txt="${L[s6_p25_banner]}" ;;
                         "reject")     p25_txt="${L[s6_p25_rej]}" ;;
                         "proxy_deny") p25_txt="${L[s6_p25_px_no]}"; listen_note="" ;;
+                        "noipv6")     p25_txt="${L[s6_p25_no6]}"; listen_note="" ;;
+                        "dnserr")     p25_txt="${L[s6_p25_dnserr]}"; listen_note="" ;;
                         *)            p25_txt="${L[s6_p25_no]}" ;;
                     esac
                     if [[ -n "$listen_note" ]] && (($(display_width "$p25_txt") + $(display_width "$listen_note") > s6_max_w)); then
@@ -7769,7 +9846,7 @@ inspect_ip() {
                         name="${entry%%:*}"
                         st=""
                         [[ -f "$dir/smtp_$name" ]] && st=$(cat "$dir/smtp_$name")
-                        [[ "$st" == "ok" || "$st" == "reject" ]] && any_mx_conn=1
+                        [[ "$st" == "ok" || "$st" == "reject" || "$st" == "banner" ]] && any_mx_conn=1
                     done
                     if [[ $any_mx_conn -eq 1 ]]; then
                         printf "${Font_Cyan}%s${Font_Suffix}" "${L[s6_conn]}"
@@ -7780,9 +9857,10 @@ inspect_ip() {
                             [[ -f "$dir/smtp_$name" ]] && st=$(cat "$dir/smtp_$name")
                             mx_bw=$((${#name} + 1))
                             case "$st" in
-                                ok)     mx_badge="+${Back_Green}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
-                                reject) mx_badge="!${Back_Yellow}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
-                                *)      mx_badge="-${Back_Red}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
+                                ok)            mx_badge="+${Back_Green}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
+                                reject|banner) mx_badge="!${Back_Yellow}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
+                                noipv6|dnserr) mx_badge="~${Font_D}${name}${Font_Suffix}" ;;
+                                *)             mx_badge="-${Back_Red}${Font_White}${Font_B}${name}${Font_Suffix}" ;;
                             esac
                             if ((mx_cur_w > 0 && mx_cur_w + 1 + mx_bw > s6_max_w)); then
                                 printf "\n%*s" "$s6_pad_w" ""
@@ -7795,7 +9873,7 @@ inspect_ip() {
                             ((mx_cur_w += mx_bw))
                         done
                         printf "\n"
-                    else
+                    elif [[ "$mail_st" != "noipv6" && "$mail_st" != "dnserr" ]]; then
                         printf "${Font_Cyan}%s%b${Font_Suffix}\n" "${L[s6_conn]}" "${L[s6_unreach]}"
                     fi
                 fi
@@ -7811,6 +9889,7 @@ inspect_ip() {
                             dyn)          printf "${Font_Yellow}Generic/Dynamic PTR (FCrDNS OK, spam risk)${Font_Suffix}\n" ;;
                             mismatch_dyn) printf "${Font_Yellow}Generic PTR & Forward Mismatch${Font_Suffix}\n" ;;
                             mismatch)     printf "${Font_Yellow}Unverified (PTR exists, forward A/AAAA mismatch)${Font_Suffix}\n" ;;
+                            unknown)      printf "${Font_Yellow}Unverified (DNS Lookup Timeout/Unavailable)${Font_Suffix}\n" ;;
                             *)            printf "${Font_Red}Missing PTR (Direct Port 25 mail likely rejected)${Font_Suffix}\n" ;;
                         esac
                     else
@@ -7819,6 +9898,7 @@ inspect_ip() {
                             dyn)          printf "${Font_Yellow}受限（正反向闭环，但属动态/泛解析特征）${Font_Suffix}\n" ;;
                             mismatch_dyn) printf "${Font_Yellow}未闭环（泛解析特征且正向未指回本 IP）${Font_Suffix}\n" ;;
                             mismatch)     printf "${Font_Yellow}未闭环（存在 PTR 记录，但正向未指回本 IP）${Font_Suffix}\n" ;;
+                            unknown)      printf "${Font_Yellow}待验（反向或正向 DNS 查询不可用）${Font_Suffix}\n" ;;
                             *)            printf "${Font_Red}缺失（无 PTR 记录，Gmail/Outlook 直投易拒收）${Font_Suffix}\n" ;;
                         esac
                     fi
@@ -7847,21 +9927,25 @@ inspect_ip() {
                         esac
                     fi
                     if [[ -f "$dir/web_blocklistde" ]]; then
-                        local b_r
-                        IFS='|' read -r _ b_r <"$dir/web_blocklistde"
-                        if [[ "${b_r:-0}" == "0" ]]; then
+                        local b_a b_r
+                        IFS='|' read -r b_a b_r <"$dir/web_blocklistde"
+                        if [[ "${b_a:-0}" == "0" && "${b_r:-0}" == "0" ]]; then
                             add_web_badge "$Back_Green" "Blocklist.de:0"
-                        else
+                        elif [[ "${b_r:-0}" != "0" ]]; then
                             add_web_badge "$Back_Red" "Blocklist.de:${b_r}"
+                        else
+                            add_web_badge "$Back_Red" "Blocklist.de:${b_a}"
                         fi
                     fi
                     if [[ -f "$dir/web_sfs" ]]; then
-                        local s_ap s_fr
+                        local s_ap s_fr s_hit
                         IFS='|' read -r s_ap s_fr <"$dir/web_sfs"
                         if [[ "${s_ap:-0}" == "0" ]]; then
                             add_web_badge "$Back_Green" "StopForumSpam:0"
                         else
-                            add_web_badge "$Back_Red" "StopForumSpam:${s_fr}"
+                            s_hit="$s_fr"
+                            [[ -z "$s_hit" || "$s_hit" == "0" ]] && s_hit="$s_ap"
+                            add_web_badge "$Back_Red" "StopForumSpam:${s_hit}"
                         fi
                     fi
                     if [[ -f "$dir/web_mxtoolbox" ]]; then
@@ -7925,12 +10009,12 @@ inspect_ip() {
                     local bf bst bname
                     for bf in "$dir"/bl_*; do
                         [[ -f "$bf" ]] || continue
-                        ((bl_t++))
+                        ((++bl_t))
                         IFS='|' read -r bst bname <"$bf"
                         case "$bst" in
-                            clean)  ((bl_c++)) ;;
-                            marked) ((bl_m++)) ;;
-                            listed) ((bl_b++)); bl_hits+=("$bname") ;;
+                            clean)  ((++bl_c)) ;;
+                            marked) ((++bl_m)) ;;
+                            listed) ((++bl_b)); bl_hits+=("$bname") ;;
                         esac
                     done
                     if ((bl_t > 0)); then
@@ -7956,6 +10040,8 @@ inspect_ip() {
                             done
                             printf "${Font_Suffix}\n"
                         fi
+                    else
+                        printf "${Font_Cyan}%s%b\n" "${L[s6_dnsbl]}" "${L[s6_bl_err]}"
                     fi
                 fi
             )
@@ -7968,16 +10054,18 @@ inspect_ip() {
         printf '%72s\n' '' | tr ' ' '='
     )
 
+    [[ -z "$PRIMARY_CC" && -n "$cc" ]] && PRIMARY_CC="$cc"
+
     # ---------------- Ephemeral Per-Stack SVG->PNG Generation & Upload ----------------
     local report_body="$report"
     local img_url=""
     if [[ $UPLOAD_IMG -eq 1 ]]; then
-        start_spinner "$ip_disp" "${L[prog_img]}" 96
+        ((quiet_buf == 0)) && start_spinner "$ip_disp" "${L[prog_img]}" 96
         local tmp_svg="$dir/report_v${stack}.svg"
         render_report_svg "IPv${stack} · ${ip_disp}" "$tmp_svg" <<<"$report_body"
         img_url=$(upload_report_image "$tmp_svg")
-        rm -f "$tmp_svg" "${tmp_svg%.svg}.png"
-        stop_spinner
+        rm -f "$tmp_svg" "${tmp_svg%.svg}.png" 2>/dev/null || true
+        ((quiet_buf == 0)) && stop_spinner
         if [[ -n "$img_url" ]]; then
             report+=$'\n'"$(printf "${Font_Cyan}%s${Font_Green}%s${Font_Suffix}" "${L[img_url]}" "$img_url")"
         fi
@@ -8017,13 +10105,13 @@ inspect_ip() {
         local bl_t=0 bl_c=0 bl_m=0 bl_b=0 bf bst
         for bf in "$dir"/bl_*; do
             [[ -f "$bf" ]] || continue
-            ((bl_t++))
+            ((++bl_t))
             IFS='|' read -r bst _ <"$bf"
-            case "$bst" in clean) ((bl_c++)) ;; marked) ((bl_m++)) ;; listed) ((bl_b++)) ;; esac
+            case "$bst" in clean) ((++bl_c)) ;; marked) ((++bl_m)) ;; listed) ((++bl_b)) ;; esac
         done
 
         jq -cn \
-            --arg ver "$SCRIPT_VERSION" \
+            --arg ver "$IP_MOD_VERSION" \
             --arg project_url "$PROJECT_URL" \
             --arg time "${L[head_time_raw]}" \
             --arg ip "$ip_disp" \
@@ -8036,19 +10124,20 @@ inspect_ip() {
             --arg prefix_history "$hist_plain" \
             --arg city "$city_str" \
             --arg cc "$cc" \
-            --arg reg_cc "$reg_cc" \
+            --arg reg_cc "$eff_reg_cc" \
+            --arg rir_reg_cc "$reg_cc" \
             --arg tz "$tz" \
             --arg ggeo "$gem_loc" \
             --arg gcc "$gem_cc" \
             --arg mcc "$meta_cc" \
             --arg mcountry "$meta_name" \
-            --argjson native "$([[ $is_native -eq 1 ]] && echo true || echo false)" \
+            --argjson native "$(if [[ $is_native -eq 1 ]]; then echo true; elif [[ $is_native -eq 0 ]]; then echo false; else echo null; fi)" \
             --arg ownership "$ownership_attr" \
             --argjson skip_mail "$SKIP_MAIL" \
-            --arg s_ippure "$(kv_get "$dir/ippure" "score")" \
-            --arg s_scam "$(kv_get "$dir/scamalytics" "score")" \
-            --arg s_ipforai_env "$(kv_get "$dir/ipforai" "env_score")" \
-            --arg s_ipquery "$(kv_get "$dir/ipquery" "score")" \
+            --arg s_ippure "$s_ippure_n" \
+            --arg s_scam "$s_scam_n" \
+            --arg s_proxycheck "$s_pxc_n" \
+            --arg s_ipforai_risk "$s_airisk_n" \
             --arg reg_suite "$suite" \
             --arg mail_p25 "$([[ -f "$dir/mail_local" ]] && cat "$dir/mail_local" || echo "")" \
             --arg mail_fcrdns "$([[ -f "$dir/mail_fcrdns" ]] && cut -d'|' -f1 <"$dir/mail_fcrdns" || echo "")" \
@@ -8062,7 +10151,7 @@ inspect_ip() {
             --argjson bl_listed "$bl_b" \
             '{
                 head: ({ version: $ver } + (if $project_url=="" then {} else { projectUrl: $project_url } end) + { time: $time, ip: $ip, stack: $stack, imageUrl: (if $img_url=="" then null else $img_url end) }),
-                basic: {
+                basic: ({
                     asn: (if $asn=="" then null else ("AS"+$asn) end),
                     organization: (if $org=="" then null else $org end),
                     prefixAssignment: (if $prefix_assign=="" then null else $prefix_assign end),
@@ -8070,18 +10159,19 @@ inspect_ip() {
                     prefixHistory: (if $prefix_history=="" then null else $prefix_history end),
                     city: (if $city=="" then null else $city end),
                     countryCode: (if $cc=="" then null else $cc end),
-                    registeredCountryCode: (if $reg_cc=="" then null else $reg_cc end),
+                    registeredCountryCode: (if $reg_cc=="" then null else $reg_cc end)
+                } + (if ($rir_reg_cc != "" and $rir_reg_cc != $reg_cc) then { parentRegisteredCountryCode: $rir_reg_cc } else {} end) + {
                     timezone: (if $tz=="" then null else $tz end),
                     googleGeo: (if $ggeo=="" then null else { location: $ggeo, countryCode: $gcc } end),
                     metaGeo: (if $mcc=="" then null else { countryCode: $mcc, country: $mcountry } end),
                     isNative: $native,
-                    ownership: (if $ownership=="" then null else $ownership end)
-                },
+                    ownership: (if ($ownership=="" or $ownership=="unknown") then null else $ownership end)
+                }),
                 scores: {
-                    ippureFraudScore: (if $s_ippure=="" then null else ($s_ippure|tonumber) end),
-                    scamalyticsScore: (if $s_scam=="" then null else ($s_scam|tonumber) end),
-                    ipforaiRiskScore: (if $s_ipforai_env=="" then null else ([0, (100 - ($s_ipforai_env|tonumber))] | max) end),
-                    ipqueryRiskScore: (if $s_ipquery=="" then null else ($s_ipquery|tonumber) end)
+                    ippureFraudScore: ($s_ippure | tonumber? // null),
+                    scamalyticsScore: ($s_scam | tonumber? // null),
+                    proxycheckRiskScore: ($s_proxycheck | tonumber? // null),
+                    ipforaiRiskScore: ($s_ipforai_risk | tonumber? // null)
                 },
                 unlock: {
                     global: $global_media,
@@ -8102,72 +10192,339 @@ inspect_ip() {
                 } end)
             }'
     )
-    JSON_REPORTS+=("$json_obj")
-
-    if [[ $MODE_JSON -eq 0 ]]; then
-        printf "%s\n\n" "$report"
+    if [[ $MODE_OUTPUT -eq 1 && "$OUTPUT_FILE" =~ \.[sS][vV][gG]$ ]]; then
+        render_report_svg "IPv${stack} · ${ip_disp}" "$(svg_output_target_path "ip_v${stack}")" 1 <<<"$report_body" || exit $?
     fi
 
-    if [[ $MODE_OUTPUT -eq 1 ]]; then
-        case "$OUTPUT_FILE" in
-            *.[aA][nN][sS][iI])
-                printf "%s\n\n" "$report" >>"$OUTPUT_FILE" ;;
-            *.[jJ][sS][oO][nN])
-                : ;; # Written once at end for valid combined JSON
-            *.[sS][vV][gG])
-                local svg_out="$OUTPUT_FILE"
-                if [[ $HAS_V4 -eq 1 && $CHECK_V4 -eq 1 && $HAS_V6 -eq 1 && $CHECK_V6 -eq 1 ]]; then
-                    local svg_ext="${OUTPUT_FILE##*.}"
-                    local svg_base="${OUTPUT_FILE%.*}"
-                    svg_out="${svg_base}_v${stack}.${svg_ext}"
-                    [[ -f "$OUTPUT_FILE" && ! -s "$OUTPUT_FILE" ]] && rm -f "$OUTPUT_FILE"
-                fi
-                render_report_svg "IPv${stack} · ${ip_disp}" "$svg_out" <<<"$report_body" ;;
-            *)
-                printf "%s\n\n" "$report" | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' >>"$OUTPUT_FILE" ;;
-        esac
+    if ((quiet_buf == 0)); then
+        JSON_REPORTS+=("$json_obj")
+        IP_ANSI_REPORTS+=("$report")
+        if [[ $MODE_JSON -eq 0 ]]; then
+            printf "%s\n\n" "$report"
+        fi
     fi
+
+    # ---------------- Build Rich Markdown Fragment for IPv4/IPv6 ----------------
+    _md_unlock_status() {
+        local st="$1" reg="$2" mth="$3"
+        local tag=""
+        if [[ "$LANG_CODE" == "en" ]]; then
+            case "$st" in
+                yes)     tag="✅ Yes" ;;
+                pass)    tag="✅ Clean" ;;
+                no)      tag="❌ Blocked" ;;
+                cn)      tag="❌ China" ;;
+                noprem)  tag="❌ NoPrem" ;;
+                org)     tag="⚠️ Originals" ;;
+                web)     tag="⚠️ WebOnly" ;;
+                app)     tag="⚠️ AppOnly" ;;
+                idc)     tag="⚠️ IDC" ;;
+                limited) tag="⚠️ Limited" ;;
+                captcha) tag="⚠️ CAPTCHA" ;;
+                ro_edit) tag="⚠️ EditBlocked" ;;
+                pending) tag="⏳ Pending" ;;
+                noipv6)  tag="➖ NoIPv6" ;;
+                *)       tag="❌ Failed" ;;
+            esac
+        else
+            case "$st" in
+                yes)     tag="✅ 解锁" ;;
+                pass)    tag="✅ 直通" ;;
+                no)      tag="❌ 屏蔽" ;;
+                cn)      tag="❌ 送中" ;;
+                noprem)  tag="❌ 禁会员" ;;
+                org)     tag="⚠️ 仅自制" ;;
+                web)     tag="⚠️ 仅网页" ;;
+                app)     tag="⚠️ 仅APP" ;;
+                idc)     tag="⚠️ 机房受限" ;;
+                limited) tag="⚠️ 受约束" ;;
+                captcha) tag="⚠️ 需验证" ;;
+                ro_edit) tag="⚠️ 禁编辑" ;;
+                pending) tag="⏳ 待支持" ;;
+                noipv6)  tag="➖ 无IPv6" ;;
+                *)       tag="❌ 失败" ;;
+            esac
+        fi
+        [[ -n "$reg" && "$reg" != "-" && "$reg" != "null" ]] && tag+=" \`[${reg}]\`"
+        [[ "$mth" == "dns" ]] && tag+=" *(DNS)*"
+        printf '%s' "$tag"
+    }
+
+    local ip_md
+    ip_md=$(
+        local cn=1
+        [[ "$LANG_CODE" == "en" ]] && cn=0
+        local nat_md own_md reg_md org_md="${org//|//}" l2_md="${l2_plain//|//}" lease_md="${lease_name//|//}"
+        local asn_md
+        if [[ -n "$asn" ]]; then
+            asn_md="AS${asn}"
+        elif ((asn_unassigned == 1)); then
+            asn_md="${L[s1_noasn]}"
+        else
+            asn_md="${L[s1_unkasn]}"
+        fi
+        if ((cn)); then
+            if [[ $is_native -eq 1 ]]; then nat_md="原生 IP"; elif [[ $is_native -eq 0 ]]; then nat_md="广播 IP"; else nat_md="归属待验"; fi
+            case "$ownership_attr" in
+                dual_isp)           own_md="双 ISP 家宽" ;;
+                isp)                own_md="家宽 ISP" ;;
+                single_isp_hosting) own_md="单 ISP 托管" ;;
+                enterprise)         own_md="政企 / 教育网" ;;
+                unknown)            own_md="类型未知" ;;
+                *)                  own_md="机房 / 云托管" ;;
+            esac
+            reg_md="\`[${eff_reg_cc:--}]\`"
+            if [[ -n "$rir_cc" && -n "$sub_reg_cc" && "$rir_cc" != "$sub_reg_cc" ]]; then
+                reg_md="\`[${sub_reg_cc}]\` (父网 \`[${rir_cc}]\`)"
+            fi
+            printf "### IPv%s 质量与流媒体/AI 解锁（\`%s\`）\n\n" "$stack" "$ip_disp"
+            [[ -n "$img_url" ]] && printf "![IPv%s 质量与解锁报告](%s)\n\n" "$stack" "$img_url"
+            printf "| 基础与风控维度 | 检测结果 |\n| :--- | :--- |\n"
+            printf "| **ASN / 组织** | \`%s\` · %s |\n" "$asn_md" "${org_md:-未知}"
+            [[ -n "$l2_md" ]] && printf "| **网段归属** | \`%s\`%s |\n" "$l2_md" "${lease_md:+ · 租赁平台: \`$lease_md\`}"
+            printf "| **地区与属性** | 注册地 %s / 使用地 \`[%s] %s\` · **%s · %s** |\n" "$reg_md" "${cc:--}" "${country_name:-}" "$nat_md" "$own_md"
+            if [[ -n "$gem_loc" || -n "$meta_cc" ]]; then
+                printf "| **Google / Meta 定位** | Google: \`[%s] %s\` · Meta: \`[%s] %s\` |\n" "${gem_cc:-?}" "${gem_loc:--}" "${meta_cc:-?}" "${meta_name:--}"
+            fi
+        else
+            if [[ $is_native -eq 1 ]]; then nat_md="Native IP"; elif [[ $is_native -eq 0 ]]; then nat_md="Broadcast IP"; else nat_md="Unverified"; fi
+            case "$ownership_attr" in
+                dual_isp)           own_md="Dual-ISP Residential" ;;
+                isp)                own_md="Residential ISP" ;;
+                single_isp_hosting) own_md="Single-ISP Hosting" ;;
+                enterprise)         own_md="Enterprise / Edu" ;;
+                unknown)            own_md="Unknown Type" ;;
+                *)                  own_md="Datacenter / Cloud" ;;
+            esac
+            reg_md="\`[${eff_reg_cc:--}]\`"
+            if [[ -n "$rir_cc" && -n "$sub_reg_cc" && "$rir_cc" != "$sub_reg_cc" ]]; then
+                reg_md="\`[${sub_reg_cc}]\` (Parent \`[${rir_cc}]\`)"
+            fi
+            printf "### IPv%s Quality & Unlock Report (\`%s\`)\n\n" "$stack" "$ip_disp"
+            [[ -n "$img_url" ]] && printf "![IPv%s Quality Report](%s)\n\n" "$stack" "$img_url"
+            printf "| Attribute | Value |\n| :--- | :--- |\n"
+            printf "| **ASN / Org** | \`%s\` · %s |\n" "$asn_md" "${org_md:-Unknown}"
+            [[ -n "$l2_md" ]] && printf "| **Prefix / Subnet** | \`%s\`%s |\n" "$l2_md" "${lease_md:+ · Lease: \`$lease_md\`}"
+            printf "| **Geo & Type** | Reg %s / Geo \`[%s] %s\` · **%s · %s** |\n" "$reg_md" "${cc:--}" "${country_name:-}" "$nat_md" "$own_md"
+            if [[ -n "$gem_loc" || -n "$meta_cc" ]]; then
+                printf "| **Google / Meta Geo** | Google: \`[%s] %s\` · Meta: \`[%s] %s\` |\n" "${gem_cc:-?}" "${gem_loc:--}" "${meta_cc:-?}" "${meta_name:--}"
+            fi
+        fi
+
+        if ((cn)); then
+            printf "| **多源风险评分** | IPPure: \`%s\` · Scamalytics: \`%s\` · ProxyCheck: \`%s\` · IPForAI: \`%s\` |\n" \
+                "${s_ippure_n:-N/A}" "${s_scam_n:-N/A}" "${s_pxc_n:-N/A}" "${s_airisk_n:-N/A}"
+        else
+            printf "| **Risk Scores** | IPPure: \`%s\` · Scamalytics: \`%s\` · ProxyCheck: \`%s\` · IPForAI: \`%s\` |\n" \
+                "${s_ippure_n:-N/A}" "${s_scam_n:-N/A}" "${s_pxc_n:-N/A}" "${s_airisk_n:-N/A}"
+        fi
+
+        if [[ $SKIP_MAIL -eq 0 ]]; then
+            local mp25="" mfcr="" bl_t=0 bl_b=0 bf bst
+            [[ -f "$dir/mail_local" ]] && mp25=$(cat "$dir/mail_local")
+            [[ -f "$dir/mail_fcrdns" ]] && mfcr=$(cut -d'|' -f1 <"$dir/mail_fcrdns")
+            for bf in "$dir"/bl_*; do
+                [[ -f "$bf" ]] || continue
+                ((++bl_t))
+                IFS='|' read -r bst _ <"$bf"
+                [[ "$bst" == "listed" ]] && ((++bl_b))
+            done
+            if ((cn)); then
+                printf "| **邮局与黑名单** | 25端口: \`%s\` · FCrDNS: \`%s\`%s |\n" \
+                    "${mp25:-N/A}" "${mfcr:-N/A}" "$( ((bl_t > 0)) && printf " · DNSBL命中: \`%d / %d\`" "$bl_b" "$bl_t" || true )"
+            else
+                printf "| **Mail & DNSBL** | Port 25: \`%s\` · FCrDNS: \`%s\`%s |\n" \
+                    "${mp25:-N/A}" "${mfcr:-N/A}" "$( ((bl_t > 0)) && printf " · DNSBL Listed: \`%d / %d\`" "$bl_b" "$bl_t" || true )"
+            fi
+        fi
+        printf "\n"
+
+        # Streaming & AI Unlock compact table
+        if ((cn)); then
+            printf "| 类别 | 服务解锁状态 |\n| :--- | :--- |\n"
+        else
+            printf "| Category | Unlock Results |\n| :--- | :--- |\n"
+        fi
+        local -a g_items=("tiktok:TikTok" "disney:Disney+" "netflix:Netflix" "youtube:YouTube" "amazon:PrimeVideo" "spotify:Spotify" "reddit:Reddit")
+        local row_parts="" it fk lbl st reg mth
+        for it in "${g_items[@]}"; do
+            fk="${it%%:*}"; lbl="${it#*:}"; st="bad"; reg=""; mth=""
+            [[ -f "$dir/m_${fk}" ]] && IFS='|' read -r st reg mth _ <"$dir/m_${fk}"
+            [[ -n "$row_parts" ]] && row_parts+=" · "
+            row_parts+="**${lbl}**: $(_md_unlock_status "$st" "$reg" "$mth")"
+        done
+        if ((cn)); then
+            printf "| **跨国流媒体** | %s |\n" "$row_parts"
+        else
+            printf "| **Global Media** | %s |\n" "$row_parts"
+        fi
+
+        local -a a_items=("chatgpt:ChatGPT" "claude:Claude" "gemini:Gemini" "grok:Grok" "meta:MetaAI")
+        row_parts=""
+        for it in "${a_items[@]}"; do
+            fk="${it%%:*}"; lbl="${it#*:}"; st="bad"; reg=""; mth=""
+            [[ -f "$dir/a_${fk}" ]] && IFS='|' read -r st reg mth _ <"$dir/a_${fk}"
+            [[ -n "$row_parts" ]] && row_parts+=" · "
+            row_parts+="**${lbl}**: $(_md_unlock_status "$st" "$reg" "$mth")"
+        done
+        if ((cn)); then
+            printf "| **AI 服务** | %s |\n" "$row_parts"
+        else
+            printf "| **AI Services** | %s |\n" "$row_parts"
+        fi
+
+        local -a w_items=("google:Google" "cf:CF-WAF" "wiki:WikiEdit")
+        row_parts=""
+        for it in "${w_items[@]}"; do
+            fk="${it%%:*}"; lbl="${it#*:}"; st="bad"; reg=""; mth=""
+            [[ -f "$dir/w_${fk}" ]] && IFS='|' read -r st reg mth _ <"$dir/w_${fk}"
+            [[ -n "$row_parts" ]] && row_parts+=" · "
+            row_parts+="**${lbl}**: $(_md_unlock_status "$st" "$reg" "$mth")"
+        done
+        if ((cn)); then
+            printf "| **搜索与站点风控** | %s |\n" "$row_parts"
+        else
+            printf "| **Search & Web Access** | %s |\n" "$row_parts"
+        fi
+
+        if ((${#REG_KEYS[@]} > 0)); then
+            row_parts=""
+            local ri
+            for ((ri = 0; ri < ${#REG_KEYS[@]}; ri++)); do
+                fk="${REG_KEYS[ri]}"; lbl="${REG_LABELS[ri]}"; st="bad"; reg=""; mth=""
+                [[ -f "$dir/reg_${fk}" ]] && IFS='|' read -r st reg mth _ <"$dir/reg_${fk}"
+                [[ -n "$row_parts" ]] && row_parts+=" · "
+                row_parts+="**${lbl}**: $(_md_unlock_status "$st" "$reg" "$mth")"
+            done
+            if ((cn)); then
+                printf "| **地区流媒体 (%s)** | %s |\n" "$REG_SUITE_TITLE" "$row_parts"
+            else
+                printf "| **Regional (%s)** | %s |\n" "$REG_SUITE_TITLE" "$row_parts"
+            fi
+        fi
+        printf "\n"
+    )
+    if ((quiet_buf == 1)); then
+        printf '%s' "$cc" >"$dir/out.cc"
+        printf '%s' "$json_obj" >"$dir/out.json"
+        printf '%s' "$report" >"$dir/out.ansi"
+        printf '%s' "$ip_md" >"$dir/out.md"
+        return 0
+    fi
+    IP_MD_SECTIONS+=("$ip_md")
+}
+
+run_module_ip() {
+    local ip_live_av=-1
+    IFS='|' read -r _ ip_live_av _ _ <<<"$(read_live_mem_kb)"
+    # Run IPv4 and IPv6 concurrently when >= 384 MiB RAM is free; fall back to sequential on ultra-low-RAM (<384 MiB) boxes
+    if [[ $HAS_V4 -eq 1 && $CHECK_V4 -eq 1 && $HAS_V6 -eq 1 && $CHECK_V6 -eq 1 ]] && ((ip_live_av < 0 || ip_live_av >= 393216)); then
+        local tag_lbl="IPv4 + IPv6"
+        [[ "$LANG_CODE" == "cn" ]] && tag_lbl="双栈 IP 质量"
+        start_spinner "$tag_lbl" "${L[prog_db]}" 45
+        inspect_ip "$IPV4" 4 1 &
+        local pid4=$!
+        inspect_ip "$IPV6" 6 1 &
+        local pid6=$!
+        wait "$pid4" 2>/dev/null || true
+        wait "$pid6" 2>/dev/null || true
+        stop_spinner
+
+        local st d_st st_cc st_json st_ansi st_md
+        for st in 4 6; do
+            d_st="$WORK_ROOT/run_v${st}"
+            [[ -f "$d_st/out.ansi" ]] || continue
+            st_cc=$(cat "$d_st/out.cc" 2>/dev/null || true)
+            st_json=$(cat "$d_st/out.json" 2>/dev/null || true)
+            st_ansi=$(cat "$d_st/out.ansi" 2>/dev/null || true)
+            st_md=$(cat "$d_st/out.md" 2>/dev/null || true)
+            [[ -z "$PRIMARY_CC" && -n "$st_cc" ]] && PRIMARY_CC="$st_cc"
+            [[ -n "$st_json" ]] && JSON_REPORTS+=("$st_json")
+            [[ -n "$st_ansi" ]] && IP_ANSI_REPORTS+=("$st_ansi")
+            if [[ $MODE_JSON -eq 0 && -n "$st_ansi" ]]; then
+                printf "%s\n\n" "$st_ansi"
+            fi
+            [[ -n "$st_md" ]] && IP_MD_SECTIONS+=("$st_md")
+        done
+        return 0
+    fi
+    [[ $HAS_V4 -eq 1 && $CHECK_V4 -eq 1 ]] && inspect_ip "$IPV4" 4 0
+    [[ $HAS_V6 -eq 1 && $CHECK_V6 -eq 1 ]] && inspect_ip "$IPV6" 6 0
+    return 0
 }
 
 # ----------------------------- CLI Parsing & Main -----------------------------
 parse_args() {
-    local -a args=()
-    local arg
-    for arg in "$@"; do
+    local -a argv=("$@")
+    local idx=0 argc=${#argv[@]}
+    _require_opt_val() {
+        local val="${1:-}"
+        if [[ -z "$val" || "$val" == -* ]]; then
+            init_lang
+            echo -e "${Font_Red}${Font_B}${L[err_param]}${Font_Suffix}" >&2
+            exit 1
+        fi
+    }
+    while ((idx < argc)); do
+        local arg="${argv[$idx]}"
+        ((idx++))
         case "$arg" in
             --no-img|--no-image) UPLOAD_IMG=0 ;;
-            --help) show_help ;;
-            *) args+=("$arg") ;;
-        esac
-    done
-    OPTIND=1
-    while getopts ":46fhi:jl:no:x:yEIR:S" opt "${args[@]}"; do
-        case "$opt" in
-            4)
-                if [[ $CHECK_V4 -eq 0 ]]; then init_lang; echo -e "${Font_Red}${L[err_param]}${Font_Suffix}" >&2; exit 4; fi
-                CHECK_V6=0 ;;
-            6)
-                if [[ $CHECK_V6 -eq 0 ]]; then init_lang; echo -e "${Font_Red}${L[err_param]}${Font_Suffix}" >&2; exit 6; fi
-                CHECK_V4=0 ;;
-            f) FULL_IP=1 ;;
-            h) show_help ;;
-            i) USE_NIC="$OPTARG" ;;
-            j) MODE_JSON=1 ;;
-            l)
-                case "${OPTARG,,}" in
-                    cn|zh*) LANG_CODE="cn" ;;
-                    *) LANG_CODE="en" ;;
-                esac ;;
-            n) MODE_NO_DEP=1 ;;
-            o)
-                MODE_OUTPUT=1
-                OUTPUT_FILE="$OPTARG" ;;
-            x) setup_proxy "$OPTARG" ;;
-            y) MODE_YES_DEP=1 ;;
-            E) LANG_CODE="en" ;;
-            I) UPLOAD_IMG=0 ;;
-            R) REGION_OPT="$OPTARG" ;;
-            S) SKIP_MAIL=1 ;;
+            --version)           show_versions ;;
+            --help)              show_help ;;
+            --*|-|"")
+                init_lang
+                echo -e "${Font_Red}${Font_B}${L[err_param]}${Font_Suffix}" >&2
+                exit 1 ;;
+            -*)
+                local s="${arg#-}" pos=0 slen=${#arg}
+                ((slen--))
+                while ((pos < slen)); do
+                    local ch="${s:$pos:1}"
+                    ((pos++))
+                    case "$ch" in
+                        4)
+                            if [[ $CHECK_V4 -eq 0 ]]; then init_lang; echo -e "${Font_Red}${L[err_param]}${Font_Suffix}" >&2; exit 4; fi
+                            CHECK_V6=0 ;;
+                        6)
+                            if [[ $CHECK_V6 -eq 0 ]]; then init_lang; echo -e "${Font_Red}${L[err_param]}${Font_Suffix}" >&2; exit 6; fi
+                            CHECK_V4=0 ;;
+                        f) FULL_IP=1 ;;
+                        h) show_help ;;
+                        j) MODE_JSON=1 ;;
+                        n) MODE_NO_DEP=1 ;;
+                        y) MODE_YES_DEP=1 ;;
+                        E) LANG_CODE="en" ;;
+                        I) UPLOAD_IMG=0 ;;
+                        S) SKIP_MAIL=1 ;;
+                        V) show_versions ;;
+                        i|l|o|x|R)
+                            local opt_val=""
+                            if ((pos < slen)); then
+                                opt_val="${s:$pos}"
+                                pos=$slen
+                            elif ((idx < argc)); then
+                                opt_val="${argv[$idx]}"
+                                ((idx++))
+                            fi
+                            _require_opt_val "$opt_val"
+                            case "$ch" in
+                                i) USE_NIC="$opt_val" ;;
+                                l)
+                                    case "${opt_val,,}" in
+                                        cn|zh*) LANG_CODE="cn" ;;
+                                        *)      LANG_CODE="en" ;;
+                                    esac ;;
+                                o) MODE_OUTPUT=1; OUTPUT_FILE="$opt_val" ;;
+                                x) setup_proxy "$opt_val" ;;
+                                R) REGION_OPT="$opt_val" ;;
+                            esac ;;
+                        *)
+                            init_lang
+                            echo -e "${Font_Red}${Font_B}${L[err_param]}${Font_Suffix}" >&2
+                            exit 1 ;;
+                    esac
+                done ;;
             *)
                 init_lang
                 echo -e "${Font_Red}${Font_B}${L[err_param]}${Font_Suffix}" >&2
@@ -8179,20 +10536,37 @@ parse_args() {
 main() {
     parse_args "$@"
     init_lang
-    ensure_dependencies
 
     if [[ $MODE_OUTPUT -eq 1 ]]; then
-        if [[ -e "$OUTPUT_FILE" ]]; then
-            echo -e "${Font_Red}${Font_B}${L[err_out_exists]}${Font_Suffix}" >&2
-            exit 10
+        if [[ "$OUTPUT_FILE" =~ \.[sS][vV][gG]$ ]]; then
+            local svg_ext="${OUTPUT_FILE##*.}"
+            local svg_base="${OUTPUT_FILE%.*}"
+            local svg_cand
+            for svg_cand in "$OUTPUT_FILE" "${svg_base}_v4.${svg_ext}" "${svg_base}_v6.${svg_ext}"; do
+                if [[ -e "$svg_cand" || -L "$svg_cand" ]]; then
+                    echo -e "${Font_Red}${Font_B}${L[err_out_exists]}${Font_Suffix}" >&2
+                    exit 10
+                fi
+            done
+            if ! ( set -o noclobber; : >"$OUTPUT_FILE" ) 2>/dev/null; then
+                echo -e "${Font_Red}${Font_B}${L[err_out_write]}${Font_Suffix}" >&2
+                exit 11
+            fi
+            rm -f "$OUTPUT_FILE"
+        else
+            if [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]]; then
+                echo -e "${Font_Red}${Font_B}${L[err_out_exists]}${Font_Suffix}" >&2
+                exit 10
+            fi
+            if ! ( set -o noclobber; : >"$OUTPUT_FILE" ) 2>/dev/null; then
+                echo -e "${Font_Red}${Font_B}${L[err_out_write]}${Font_Suffix}" >&2
+                exit 11
+            fi
+            _OUTPUT_CREATED=1
         fi
-        if ! touch "$OUTPUT_FILE" 2>/dev/null; then
-            echo -e "${Font_Red}${Font_B}${L[err_out_write]}${Font_Suffix}" >&2
-            exit 11
-        fi
-        _OUTPUT_CREATED=1
     fi
 
+    ensure_dependencies
     WORK_ROOT=$(mktemp -d 2>/dev/null || mktemp -d -t ipquality.XXXXXX)
 
     detect_egress_ips
@@ -8218,14 +10592,35 @@ main() {
         exit 1
     fi
 
-    [[ $HAS_V4 -eq 1 && $CHECK_V4 -eq 1 ]] && inspect_ip "$IPV4" 4
-    [[ $HAS_V6 -eq 1 && $CHECK_V6 -eq 1 ]] && inspect_ip "$IPV6" 6
+    run_module_ip
+
+    if [[ $MODE_OUTPUT -eq 1 ]]; then
+        case "$OUTPUT_FILE" in
+            *.[mM][dD])
+                {
+                    local sec
+                    for sec in "${IP_MD_SECTIONS[@]}"; do printf "%s\n" "$sec"; done
+                } >"$OUTPUT_FILE" ;;
+            *.[aA][nN][sS][iI])
+                {
+                    local r
+                    for r in "${IP_ANSI_REPORTS[@]}"; do printf "%s\n\n" "$r"; done
+                } >"$OUTPUT_FILE" ;;
+            *.[jJ][sS][oO][nN]|*.[sS][vV][gG])
+                : ;;
+            *)
+                {
+                    local r
+                    for r in "${IP_ANSI_REPORTS[@]}"; do printf "%s\n\n" "$r"; done
+                } | sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g' >"$OUTPUT_FILE" ;;
+        esac
+    fi
 
     if [[ $MODE_JSON -eq 1 || ( $MODE_OUTPUT -eq 1 && "$OUTPUT_FILE" =~ \.[jJ][sS][oO][nN]$ ) ]]; then
-        local combined_json
+        local combined_json="[]"
         if ((${#JSON_REPORTS[@]} == 1)); then
             combined_json="${JSON_REPORTS[0]}"
-        else
+        elif ((${#JSON_REPORTS[@]} > 1)); then
             combined_json=$(printf '%s\n' "${JSON_REPORTS[@]}" | jq -s '.')
         fi
         [[ $MODE_JSON -eq 1 ]] && printf "%s\n" "$combined_json"

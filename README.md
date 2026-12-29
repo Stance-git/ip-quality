@@ -2,32 +2,31 @@
 
 简体中文 | [English](README_EN.md)
 
-一款无广告、高并发的 IPv4/IPv6 IP 质量与流媒体/AI 解锁体检脚本，集成五大 RIR 权威注册局直查、多源风控交叉校验、按地区智能流媒体检测、邮局信誉核验与自动 PNG 报告出图。
+并发检测 `IPv4/IPv6` IP 质量、RIR/BGP 路由归属、多库风险评分、流媒体与 AI 解锁及邮局信誉的 Bash 脚本，默认脱敏并支持生成无损 PNG 报告图。
 
-## 核心特性
+## 功能概览
 
-- **五大 RIR 权威数据 & BGP 历史**：直连 RIPE NCC、五大 RIR RDAP 与 ASN DNS 镜像，获取 ASN、组织、网段归属、网段租赁（`IPXO`、`LARUS`、`InterLIR` 等）、原生/广播判定及 BGP 路由历史。
-- **多源风险与 7 库原子共识定位**：聚合 IPPure、IPForAI（IP2Proxy PX12）、ipregistry、Scamalytics、IPWHOIS、IPinfo、IPQuery、ip-api、IPLark，交叉判定家宽/机房属性、0–100 风险评分及代理/VPN/Tor/滥用风险因子；采用 **7 库原子地理元组聚类投票 + WHOIS `RFC 8805 Geofeed` 最长前缀匹配 + PTR 机场码破平局**，彻底消除租赁网段（如 IPXO）跨库错位缝合。
-- **Google & Meta 实时定位**：检测 Google 与 Meta 服务端识别的 IP 归属地，自动高亮送中、受限区误判与跨国定位偏移。
-- **跨国 / AI / 搜索风控准入 / 地区智能解锁**：检测 7 项跨国流媒体与社交、5 项主流 AI 服务、3 项被动式**搜索与站点风控准入**（Google Search、Cloudflare WAF 多站点双栈仲裁、Wikipedia 匿名编辑封禁 API，单次轻量只读请求、零验证码交互），并按 IP 所属地区自动匹配当地流媒体测试（区分原生与 DNS 解锁）。
-- **邮局直投与双栈信誉核验**：实测 10 大主流邮局 25 端口 ESMTP 握手（支持 SOCKS5 代理），配合 FCrDNS 校验、Spamhaus 权威 NS、MXToolbox、Blocklist.de、StopForumSpam 及双栈并发 DNSBL（IPv4 36 家 / IPv6 17 家 RFC 5782 验证库）。
-- **无损出图 & 多格式导出**：内置零依赖暗色卡片渲染，默认经 [wsrv.nl](https://wsrv.nl/) 转为无损 PNG 并上传至无压缩永久图床（[Freeimage.host](https://freeimage.host/) 主用，[BeeIMG](https://beeimg.com/) 与 [pomf2.lain.la](https://pomf2.lain.la/) 容灾），支持 IP 打码、双栈 SOCKS5、JSON 输出（`-j`）及 `.txt`/`.ansi`/`.json`/`.svg` 本地导出。
+- **RIR/WHOIS 与 BGP 路由历史**：直连五大 RIR RDAP/WHOIS 与路由镜像，识别 ASN、网段归属、网段租赁（`IPXO`、`LARUS`、`InterLIR` 等）、原生/广播与家宽/机房属性及 BGP 历史变更。
+- **多源类型、风险评分与地理定位**：交叉比对多库使用类型、四源 0–100 风险评分（`IPPure`、`Scamalytics`、`ProxyCheck`、`IPForAI`）与代理/VPN/Tor/服务器/滥用风险因子，聚合多源城市定位并检测 Google / Meta 服务端归属地偏移。
+- **流媒体、AI 与站点风控准入**：检测 7 项跨国平台、5 项 AI 服务、3 项站点风控准入（Google Search、Cloudflare WAF、Wikipedia 编辑封禁）及按地区自动匹配的本土流媒体（区分原生与 DNS 解锁）。
+- **邮局连通性与黑名单**：检测 10 家主流邮局 25 端口 ESMTP 握手（支持 SOCKS5 代理）、FCrDNS 正反向解析闭环、邮件信誉平台及双栈并发 DNSBL。
+- **隐私脱敏与多格式导出**：默认脱敏 IP、网段与 WHOIS 标识；支持自动渲染上传无损 PNG 报告图、JSON 标准输出（`-j`）及本地 `.txt/.ansi/.json/.md/.svg` 导出。
 
 ## 快速开始
 
-默认运行（双栈检测、IP 打码、生成 PNG 报告链接）：
+默认双栈检测：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh)
 ```
 
-带参数运行（仅测 IPv4、跳过邮局检测）：
+仅测 IPv4 并跳过邮局检测：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Stance-git/ip-quality/main/ip.sh) -4 -S
 ```
 
-克隆至本地运行：
+本地克隆运行：
 
 ```bash
 git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod +x ip.sh && ./ip.sh
@@ -37,54 +36,46 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 
 | 参数 | 说明 |
 | --- | --- |
-| `-4` / `-6` | 仅测试 IPv4 / 仅测试 IPv6（默认双栈；配合 `-i <源IP>` 时建议显式指定） |
-| `-f` | 显示完整 IP、未打码网段与 WHOIS 维护者标识（默认打码） |
-| `-i <iface\|ip>` | 指定出站网卡（如 `eth1`、`wg0`）或本机源 IP；未指定 `-x` 时自动忽略环境变量代理与 `.curlrc` |
-| `-x <proxy_url>` | 指定 `http(s)://` 或 `socks5(h)://` 代理；SOCKS5 支持双栈与 25 端口检测，HTTP 代理自动跳过 25 端口 |
-| `-R <region>` | 地区流媒体套组：`auto`（默认）、`us`、`gb`、`jp`、`tw`、`hk`、`sg`、`kr`、`eu`、`au`、`cn`、`none`（跳过） |
-| `-S` | 跳过 25 端口邮局、FCrDNS、邮件信誉与 DNSBL 检测 |
-| `-I`, `--no-img` | 关闭报告 PNG 生成与图床上传（默认开启） |
-| `-l <cn\|en>` / `-E` | 报告语言：默认 `cn`（CST 时间），`-l en` 或 `-E` 切换英文（UTC 时间） |
-| `-o <filepath>` | 导出本地报告（不覆盖已有文件），支持 `.txt` / `.ansi` / `.json` / `.svg`（双栈 SVG 自动拆分为 `*_v4.svg` / `*_v6.svg`） |
-| `-j` | 输出 JSON 至 `stdout`（单栈为对象，双栈为数组；未加 `-I` 时 `head.imageUrl` 含报告图链接） |
+| `-4` / `-6` | 仅测试 IPv4 / 仅测试 IPv6（默认双栈） |
+| `-f` | 显示完整 IP、网段与 WHOIS 标识（默认脱敏） |
+| `-i <iface\|ip>` | 指定出站网卡或本机源 IP |
+| `-x <proxy_url>` | 指定 `http(s)://` 或 `socks5(h)://` 代理 |
+| `-R <region>` | 地区流媒体套组：`auto`（默认）、`us`、`gb`、`jp`、`tw`、`hk`、`sg`、`kr`、`eu`、`au`、`cn`、`none` |
+| `-S` | 跳过 25 端口邮局、FCrDNS 与 DNSBL 检测 |
+| `-I`, `--no-img` | 不生成和上传 PNG 报告图 |
+| `-l <cn\|en>` / `-E` | 报告语言：默认 `cn`（CST），`-l en` 或 `-E` 切换英文（UTC） |
+| `-o <filepath>` | 导出本地报告（不覆盖已有文件）：`.txt` / `.ansi` / `.json` / `.md` / `.svg` |
+| `-j` | 输出结构化 JSON 至 `stdout`（单栈为对象，双栈为数组） |
 | `-n` / `-y` | 跳过依赖检查 / 自动安装缺失依赖 |
+| `-V`, `--version` | 显示版本信息 |
 | `-h`, `--help` | 显示帮助信息 |
 
-## 使用示例
+## 常用示例
 
 ```bash
 # 默认双栈检测
 ./ip.sh
 
-# 本机 IPv4 完整信息自查（不上传图床）
+# 本机 IPv4 完整信息自查（不上传图片）
 ./ip.sh -4 -f -I
 
 # 快速检测跨国流媒体与 AI（跳过地区流媒体与邮局）
 ./ip.sh -4 -R none -S
 
-# 指定网卡或源 IP 出站
+# 指定网卡、源 IP 或通过代理检测
 ./ip.sh -i wg0 -4
-./ip.sh -i 203.0.113.10 -4
-./ip.sh -i 2001:db8::10 -6
-
-# 通过 SOCKS5 / HTTP 代理检测
 ./ip.sh -x socks5://user:pass@198.51.100.10:1080
-./ip.sh -4 -x http://127.0.0.1:7890 -S
 
-# 强制日本区流媒体 + 英文报告
-./ip.sh -4 -E -R jp -I
-
-# 导出本地文件或解析 JSON
-./ip.sh -4 -I -o report.svg
+# 导出本地文件或提取 JSON 字段
 ./ip.sh -I -o report.json
 ./ip.sh -4 -I -j | jq '{ip: .head.ip, risk: .scores, ai: .unlock.ai}'
 ```
 
-## 流媒体与 AI 检测覆盖
+## 检测范围
 
-- **跨国流媒体与社交**：TikTok、Disney+、Netflix、YouTube Premium、Amazon Prime Video、Spotify、Reddit
+- **跨国平台**：TikTok、Disney+、Netflix、YouTube Premium、Amazon Prime Video、Spotify、Reddit
 - **AI 服务**：ChatGPT、Claude、Gemini、Grok、Meta AI
-- **搜索与站点风控准入（被动单次探测）**：Google 搜索（`200` 直通 vs `429`/`/sorry/` 拦截与 `google.cn` 送中识别）、Cloudflare WAF（3 站点双栈 `cf-mitigated: challenge` 与封禁码多数决仲裁）、Wikipedia 编辑准入（MediaWiki 官方 `blocks|globalblocks` API 封禁核查）
+- **站点风控准入**：Google Search、Cloudflare WAF、Wikipedia 编辑准入
 
 | 分区（`-R`） | 检测平台 |
 | --- | --- |
@@ -95,25 +86,20 @@ git clone https://github.com/Stance-git/ip-quality.git && cd ip-quality && chmod
 | `hk`（港澳） | Bilibili 港澳台、Viu.com、ViuTV、MyTVSuper、Now TV、TVBAnywhere+、HBO Max、iQIYI |
 | `sg`（东南亚） | B-Global、MeWatch、Viu.com、CatchPlay+、TVBAnywhere+、HBO Max、iQIYI、Paramount+ |
 | `kr`（韩国） | Wavve、Tving、KBS、Naver TV、SOOP、iQIYI |
-| `eu`（欧洲） | 德语区：ZDF、Joyn、Sky DE · 法语区：Canal+、Molotov · 泛欧：SkyShowtime、ARTE、RaiPlay、HBO Max、Discovery+、Paramount+、Pluto TV |
+| `eu`（欧洲） | ZDF、Joyn、Sky DE、Canal+、Molotov、SkyShowtime、ARTE、RaiPlay、HBO Max、Discovery+、Paramount+、Pluto TV |
 | `au`（大洋洲） | Binge、SBS On Demand、ABC iView、9Now、10 play、BritBox、Paramount+、HBO Max、TVBAnywhere+ |
 | `cn`（中国大陆） | Bilibili 大陆 |
 
-## 依赖与测试
+## 运行依赖
 
 - **必需**：`bash >= 4.0`、`curl`、`jq`
-- **可选**（用于 DNSBL / FCrDNS / DNS 解锁方式检测）：`dig`（`dnsutils` / `bind-utils`）、`openssl`
-
-```bash
-bash tests/smoke_test.sh
-```
+- **可选**（用于 DNSBL / FCrDNS / DNS 解锁检测）：`dig`（`dnsutils` / `bind-utils`）、`openssl`
 
 ## 开源协议
 
-本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)。
+[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)
 
 ## 致谢
 
-- 感谢 [wsrv.nl](https://wsrv.nl/)（以及临时中转服务 [PixelVault](https://pixelvault.dev/)）提供免费稳定的云端图像渲染支持，使脚本在无本地字体与图形库的精简环境下也能生成清晰的无损 PNG 报告。
-- 感谢 [Freeimage.host](https://freeimage.host/)、[BeeIMG](https://beeimg.com/) 与 [pomf2.lain.la](https://pomf2.lain.la/) 提供免费、免登录、无压缩的永久图片托管与容灾支持。
-- 终端报表排版风格参考自 [xykt/IPQuality](https://github.com/xykt/IPQuality)。
+- 图片渲染与托管：[wsrv.nl](https://wsrv.nl/)、[Freeimage.host](https://freeimage.host/)、[BeeIMG](https://beeimg.com/)、[pomf2.lain.la](https://pomf2.lain.la/)
+- 报表排版参考：[xykt/IPQuality](https://github.com/xykt/IPQuality)
